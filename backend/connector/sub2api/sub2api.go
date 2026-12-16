@@ -229,16 +229,22 @@ func (c *Client) GetBalance(ctx context.Context, ch *connector.Channel, session 
 		return nil, fmt.Errorf("sub2api me: %w", err)
 	}
 	var me struct {
-		Balance float64 `json:"balance"`
+		Balance        float64  `json:"balance"`
+		TotalRecharged *float64 `json:"total_recharged"`
 	}
 	if err := json.Unmarshal(body, &me); err != nil {
 		return nil, fmt.Errorf("sub2api me decode: %w", err)
 	}
 	multiplier := c.rechargeMultiplier(ctx, ch, session)
-	return &connector.BalanceResult{
+	result := &connector.BalanceResult{
 		Balance:   connector.ApplyRechargeMultiplier(me.Balance, multiplier, ch.RechargeMultiplierMode),
 		SampledAt: time.Now(),
-	}, nil
+	}
+	if me.TotalRecharged != nil && *me.TotalRecharged >= 0 && !math.IsNaN(*me.TotalRecharged) && !math.IsInf(*me.TotalRecharged, 0) {
+		total := connector.ApplyRechargeMultiplier(*me.TotalRecharged, multiplier, ch.RechargeMultiplierMode)
+		result.TotalRecharged = &total
+	}
+	return result, nil
 }
 
 func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.CostResult, error) {
@@ -372,7 +378,7 @@ func (c *Client) GetUsageRecordsForRange(ctx context.Context, ch *connector.Chan
 			UpstreamID: record.ID,
 			APIKeyID:   record.APIKeyID,
 			ActualCost: record.ActualCost,
-			Cost:       connector.ApplyRechargeMultiplier(record.ActualCost, multiplier, ch.RechargeMultiplierMode),
+			Cost:       record.ActualCost * connector.RechargeCostFactor(multiplier, ch.RechargeMultiplierMode),
 			CreatedAt:  record.CreatedAt,
 		})
 	}
@@ -386,6 +392,11 @@ type sub2UsageRecord struct {
 	ActualCost float64   `json:"actual_cost"`
 	APIKeyID   int64     `json:"api_key_id"`
 	CreatedAt  time.Time `json:"created_at"`
+	Inflight   bool      `json:"inflight"`
+}
+
+func (r sub2UsageRecord) isTransientInflight() bool {
+	return r.Inflight || (r.ID < 0 && r.ActualCost == 0)
 }
 
 func (c *Client) listSub2UsageRecords(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, keyID *int64, start, end time.Time) ([]sub2UsageRecord, error) {
@@ -396,7 +407,7 @@ func (c *Client) SampleRecentKeyUsage(ctx context.Context, ch *connector.Channel
 	if apiKeyID <= 0 || isSub2APIKeyOnly(session) {
 		return nil, nil
 	}
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	loc := time.FixedZone("Asia/Shanghai", 8*3600)
@@ -411,34 +422,50 @@ func (c *Client) SampleRecentKeyUsage(ctx context.Context, ch *connector.Channel
 	params.Set("start_date", start.In(loc).Format("2006-01-02"))
 	params.Set("end_date", now.Format("2006-01-02"))
 	params.Set("timezone", "Asia/Shanghai")
-	params.Set("page", "1")
-	params.Set("page_size", strconv.Itoa(limit))
+	pageSize := min(limit, 100)
+	params.Set("page_size", strconv.Itoa(pageSize))
 	params.Set("sort_by", "created_at")
 	params.Set("sort_order", "desc")
-	body, err := c.getJSON(ctx, site+"/api/v1/usage?"+params.Encode(), session)
-	if err != nil {
-		return nil, fmt.Errorf("sub2api sample recent usage: %w", err)
-	}
-	var raw sub2UsagePage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("sub2api sample recent usage decode: %w", err)
-	}
 	multiplier := c.rechargeMultiplier(ctx, ch, session)
-	records := make([]connector.UsageRecord, 0, len(raw.Items))
-	for _, record := range raw.Items {
-		if record.ID <= 0 || record.ActualCost <= 0 || record.CreatedAt.IsZero() {
-			continue
+	records := make([]connector.UsageRecord, 0, limit)
+	seen := map[int64]bool{}
+	for page := 1; page <= (limit+pageSize-1)/pageSize; page++ {
+		params.Set("page", strconv.Itoa(page))
+		body, err := c.getJSON(ctx, site+"/api/v1/usage?"+params.Encode(), session)
+		if err != nil {
+			return nil, fmt.Errorf("sub2api sample recent usage: %w", err)
 		}
-		if !since.IsZero() && record.CreatedAt.Before(since) {
-			continue
+		var raw sub2UsagePage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return nil, fmt.Errorf("sub2api sample recent usage decode: %w", err)
 		}
-		records = append(records, connector.UsageRecord{
-			UpstreamID: record.ID,
-			APIKeyID:   record.APIKeyID,
-			ActualCost: record.ActualCost,
-			Cost:       connector.ApplyRechargeMultiplier(record.ActualCost, multiplier, ch.RechargeMultiplierMode),
-			CreatedAt:  record.CreatedAt,
-		})
+		newRecords := 0
+		for _, record := range raw.Items {
+			if record.isTransientInflight() {
+				continue
+			}
+			if record.ID <= 0 || record.APIKeyID != apiKeyID || record.ActualCost <= 0 || record.CreatedAt.IsZero() || seen[record.ID] {
+				continue
+			}
+			seen[record.ID] = true
+			newRecords++
+			if !since.IsZero() && record.CreatedAt.Before(since) {
+				continue
+			}
+			records = append(records, connector.UsageRecord{
+				UpstreamID: record.ID,
+				APIKeyID:   record.APIKeyID,
+				ActualCost: record.ActualCost,
+				Cost:       record.ActualCost * connector.RechargeCostFactor(multiplier, ch.RechargeMultiplierMode),
+				CreatedAt:  record.CreatedAt,
+			})
+		}
+		if len(records) >= limit || len(raw.Items) < pageSize || (raw.Pages > 0 && page >= raw.Pages) {
+			break
+		}
+		if newRecords == 0 {
+			return nil, errors.New("sub2api recent usage pagination repeated a page")
+		}
 	}
 	sort.SliceStable(records, func(i, j int) bool {
 		return records[i].CreatedAt.After(records[j].CreatedAt)
@@ -457,7 +484,7 @@ func (c *Client) CollectUsageRecordsForRange(ctx context.Context, ch *connector.
 	_, err := c.walkSub2UsageRecords(ctx, ch, session, nil, start, end, func(page []sub2UsageRecord) error {
 		records := make([]connector.UsageRecord, 0, len(page))
 		for _, record := range page {
-			records = append(records, connector.UsageRecord{UpstreamID: record.ID, APIKeyID: record.APIKeyID, CreatedAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: connector.ApplyRechargeMultiplier(record.ActualCost, multiplier, ch.RechargeMultiplierMode)})
+			records = append(records, connector.UsageRecord{UpstreamID: record.ID, APIKeyID: record.APIKeyID, CreatedAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: record.ActualCost * connector.RechargeCostFactor(multiplier, ch.RechargeMultiplierMode)})
 		}
 		return consume(records)
 	})
@@ -473,6 +500,11 @@ func (c *Client) walkSub2UsageRecords(ctx context.Context, ch *connector.Channel
 	startLabel := start.In(loc).Format("2006-01-02")
 	endLabel := inclusiveRangeEndDate(start, end)
 	records := []sub2UsageRecord{}
+	resumeOffset := int64(0)
+	if keyID == nil {
+		resumeOffset = connector.UsageRecordResumeOffsetFromContext(ctx)
+	}
+	jumped := false
 	for page := 1; page <= 10000; page++ {
 		params := url.Values{}
 		if keyID != nil {
@@ -493,9 +525,17 @@ func (c *Client) walkSub2UsageRecords(ctx context.Context, ch *connector.Channel
 		if err := json.Unmarshal(body, &raw); err != nil {
 			return nil, fmt.Errorf("sub2api usage records decode: %w", err)
 		}
+		settled := make([]sub2UsageRecord, 0, len(raw.Items))
 		for _, record := range raw.Items {
-			if record.ID <= 0 || record.APIKeyID <= 0 || record.CreatedAt.IsZero() {
-				return nil, errors.New("sub2api usage record is missing an immutable identifier")
+			// Newer sub2api deployments prepend synthetic negative-ID in-flight
+			// rows (inflight=true, actual_cost=0) to page 1. Skip them because
+			// they are unsettled and will appear with a positive immutable ID
+			// once finalized.
+			if record.isTransientInflight() {
+				continue
+			}
+			if record.ID <= 0 || record.APIKeyID < 0 || record.CreatedAt.IsZero() {
+				return nil, fmt.Errorf("sub2api usage record is missing an immutable identifier (page=%d id=%d api_key_id=%d created_at=%q)", page, record.ID, record.APIKeyID, record.CreatedAt.Format(time.RFC3339))
 			}
 			if keyID != nil && record.APIKeyID != *keyID {
 				return nil, fmt.Errorf("sub2api usage record has unexpected api key %d", record.APIKeyID)
@@ -504,13 +544,23 @@ func (c *Client) walkSub2UsageRecords(ctx context.Context, ch *connector.Channel
 			if date < startLabel || date > endLabel {
 				return nil, fmt.Errorf("sub2api usage record for key %d is outside requested date range", record.APIKeyID)
 			}
+			settled = append(settled, record)
 		}
 		if consume != nil {
-			if err := consume(raw.Items); err != nil {
-				return nil, err
+			if len(settled) > 0 {
+				if err := consume(settled); err != nil {
+					return nil, err
+				}
 			}
 		} else {
-			records = append(records, raw.Items...)
+			records = append(records, settled...)
+		}
+		effectivePageSize := raw.PageSize
+		if effectivePageSize <= 0 {
+			effectivePageSize = len(raw.Items)
+		}
+		if effectivePageSize <= 0 {
+			effectivePageSize = sub2UsagePageSize
 		}
 		if raw.Pages > 0 {
 			if page >= raw.Pages {
@@ -519,10 +569,29 @@ func (c *Client) walkSub2UsageRecords(ctx context.Context, ch *connector.Channel
 			if len(raw.Items) == 0 {
 				return nil, fmt.Errorf("sub2api usage page %d is empty before page %d", page, raw.Pages)
 			}
+			if !jumped && page == 1 && resumeOffset >= int64(effectivePageSize) {
+				// Overlap by one full page to guard against boundary shifts while
+				// skipping already-persisted head pages on rate-limited upstreams.
+				jumpTo := int(resumeOffset / int64(effectivePageSize))
+				if jumpTo > raw.Pages {
+					jumpTo = raw.Pages
+				}
+				if jumpTo > 2 {
+					page = jumpTo - 1 // loop post-statement increments to jumpTo
+				}
+				jumped = true
+			}
 			continue
 		}
-		if raw.Total <= int64(page*sub2UsagePageSize) || len(raw.Items) == 0 {
+		if raw.Total <= int64(page*effectivePageSize) || len(raw.Items) == 0 {
 			break
+		}
+		if !jumped && page == 1 && resumeOffset >= int64(effectivePageSize) {
+			jumpTo := int(resumeOffset / int64(effectivePageSize))
+			if jumpTo > 2 {
+				page = jumpTo - 1
+			}
+			jumped = true
 		}
 	}
 	return records, nil
@@ -1360,26 +1429,76 @@ func (c *Client) RevealAPIKey(ctx context.Context, ch *connector.Channel, sessio
 	return raw.Key, nil
 }
 
+var sub2RateLimitBackoffs = []time.Duration{
+	10 * time.Second,
+	20 * time.Second,
+	35 * time.Second,
+	62 * time.Second,
+	62 * time.Second,
+}
+
+func parseSub2RetryAfter(header string, fallback time.Duration) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return fallback
+	}
+	if secs, err := strconv.Atoi(header); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > 65*time.Second {
+			d = 65 * time.Second
+		}
+		return d
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		d := time.Until(t)
+		if d > 0 {
+			if d > 65*time.Second {
+				d = 65 * time.Second
+			}
+			return d
+		}
+	}
+	return fallback
+}
+
 func (c *Client) getJSON(ctx context.Context, url string, session *connector.AuthSession) ([]byte, error) {
-	req := c.http.R().SetContext(ctx)
-	if session != nil && session.AccessToken != "" {
-		req.SetHeader("Authorization", "Bearer "+session.AccessToken)
+	maxAttempts := len(sub2RateLimitBackoffs) + 1
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req := c.http.R().SetContext(ctx)
+		if session != nil && session.AccessToken != "" {
+			req.SetHeader("Authorization", "Bearer "+session.AccessToken)
+		}
+		resp, err := req.Get(url)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode() == http.StatusTooManyRequests && attempt < len(sub2RateLimitBackoffs) {
+			wait := parseSub2RetryAfter(resp.Header().Get("Retry-After"), sub2RateLimitBackoffs[attempt])
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait+time.Second {
+				return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		if resp.IsError() {
+			return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
+		}
+		var wrapped sub2Resp
+		if err := json.Unmarshal(resp.Body(), &wrapped); err != nil {
+			return nil, fmt.Errorf("decode: %w", err)
+		}
+		if wrapped.Code != 0 {
+			return nil, errors.New(wrapped.Message)
+		}
+		return wrapped.Data, nil
 	}
-	resp, err := req.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	if resp.IsError() {
-		return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
-	}
-	var wrapped sub2Resp
-	if err := json.Unmarshal(resp.Body(), &wrapped); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-	if wrapped.Code != 0 {
-		return nil, errors.New(wrapped.Message)
-	}
-	return wrapped.Data, nil
+	return nil, errors.New("sub2api request exhausted rate-limit retries")
 }
 
 type sub2APIKeyUsagePayload struct {

@@ -94,11 +94,13 @@ type ohlaoDailyAccountingRawSnapshotInput struct {
 }
 
 type ohlaoDailyAccountingAdoptRawInput struct {
-	Version uint `json:"version"`
+	Version        uint      `json:"version"`
+	Source         string    `json:"source"`
+	CollectedAt    time.Time `json:"collected_at"`
+	ConfirmPartial bool      `json:"confirm_partial"`
 }
 
 type ohlaoDailyAccountingRawSnapshotView struct {
-	NextRetryAt       *time.Time                          `json:"next_retry_at,omitempty"`
 	ID                uint                                `json:"id"`
 	BusinessDate      string                              `json:"business_date"`
 	CustomerRevenue   float64                             `json:"customer_revenue"`
@@ -667,7 +669,7 @@ func upstreamStatsErrorItem(channel storage.Channel, err error) ohlaoDailyAccoun
 }
 
 // RunOHLaoDailyAccountingFreeze records the result of a completed collection
-// attempt. Incomplete evidence stays retryable and never becomes a confirmed day.
+// attempt. Incomplete evidence requires manual review or a manual retry.
 func RunOHLaoDailyAccountingFreeze(ctx context.Context, d *Deps, date time.Time, collectionErr error) error {
 	input, err := collectOHLaoDailyAccountingRaw(ctx, d, date)
 	if err == nil && collectionErr != nil {
@@ -710,16 +712,7 @@ func finishDailyAccountingAttempt(ctx context.Context, d *Deps, date string, inp
 				return err
 			}
 		}
-		var raw storage.OHLaoDailyAccountingRawSnapshot
-		if err := tx.Where("business_date = ?", date).First(&raw).Error; err != nil {
-			return err
-		}
-		failures, delay := 0, time.Hour
-		if collectionErr != nil || input.CollectionStatus != "success" {
-			failures = raw.ConsecutiveFailures + 1
-			delay = min(15*time.Minute<<min(failures-1, 5), 6*time.Hour)
-		}
-		return tx.Model(&raw).Updates(map[string]any{"consecutive_failures": failures, "next_retry_at": time.Now().Add(delay)}).Error
+		return nil
 	})
 }
 
@@ -851,8 +844,13 @@ func collectOHLaoDailyAccountingRaw(ctx context.Context, d *Deps, date time.Time
 			row.CostCoverageComplete = false
 			continue
 		}
-		if result.Cost == 0 && (row.ChannelCost > 0 || row.Requests > 0) {
+		if result.Cost == 0 && (row.ChannelCost >= 0.01 || row.CustomerRevenue >= 0.01) {
 			row.CollectionError = "上游返回零消费，与本地消费证据不符，保留本地账目等待核对"
+			row.CostCoverageComplete = false
+			continue
+		}
+		if row.ChannelCost >= 1.0 && result.Cost > 0 && result.Cost < row.ChannelCost*0.9 && row.ChannelCost-result.Cost >= 1.0 {
+			row.CollectionError = fmt.Sprintf("上游返回成本（%.4f）显著低于本地既有记录（%.4f），疑似上游已清理历史日志，保留本地账目等待核对", result.Cost, row.ChannelCost)
 			row.CostCoverageComplete = false
 			continue
 		}
@@ -1211,18 +1209,41 @@ func ohlaoAdoptDailyAccountingRawSnapshot(c *gin.Context, d *Deps) {
 	}
 	selectedRaw := raw
 	latest := dailyAccountingLatestRawSnapshotView(raw)
-	if latest != nil {
+	switch in.Source {
+	case "frozen":
+	case "latest":
+		if latest == nil || in.CollectedAt.IsZero() || !in.CollectedAt.Equal(latest.CollectedAt) || latest.BusinessDate != closure.BusinessDate {
+			fail(c, http.StatusConflict, errors.New("重采结果已变化，请刷新后重新核对"))
+			return
+		}
 		selectedRaw = dailyAccountingRawSnapshotFromView(*latest, raw)
+	default:
+		fail(c, http.StatusBadRequest, errors.New("请明确选择冻结原始账或重采结果"))
+		return
 	}
-	result := d.DB.WithContext(ctx).Model(&storage.OHLaoDailyAccountingClosure{}).
-		Where("id = ? and version = ?", id, in.Version).
-		Updates(map[string]any{
-			"customer_revenue": selectedRaw.CustomerRevenue, "channel_cost": selectedRaw.ChannelCost,
-			"external_cost": selectedRaw.ExternalCost, "administrator_cost": selectedRaw.AdministratorCost,
-			"channel_margin": selectedRaw.ChannelMargin, "operating_profit": selectedRaw.OperatingProfit,
-			"channel_details_json": selectedRaw.ChannelDetailsJSON, "source_generated_at": selectedRaw.SourceGeneratedAt,
-			"version": gorm.Expr("version + 1"),
-		})
+	partialCollection := selectedRaw.CollectionStatus != "success" || selectedRaw.WarningChannels != 0 || strings.TrimSpace(selectedRaw.CollectionError) != ""
+	if partialCollection {
+		if selectedRaw.CollectionStatus == "failed" {
+			fail(c, http.StatusConflict, errors.New("采集失败，无法采用"))
+			return
+		}
+		if !in.ConfirmPartial {
+			fail(c, http.StatusConflict, errors.New("采集不完整；如已人工核对，请确认采用"))
+			return
+		}
+	}
+	query := d.DB.WithContext(ctx).Model(&storage.OHLaoDailyAccountingClosure{}).
+		Where("id = ? and version = ?", id, in.Version)
+	if in.Source == "latest" {
+		query = query.Where("EXISTS (SELECT 1 FROM ohlao_daily_accounting_raw_snapshots WHERE id = ? AND latest_snapshot_json = ?)", raw.ID, raw.LatestSnapshotJSON)
+	}
+	result := query.Updates(map[string]any{
+		"customer_revenue": selectedRaw.CustomerRevenue, "channel_cost": selectedRaw.ChannelCost,
+		"external_cost": selectedRaw.ExternalCost, "administrator_cost": selectedRaw.AdministratorCost,
+		"channel_margin": selectedRaw.ChannelMargin, "operating_profit": selectedRaw.OperatingProfit,
+		"channel_details_json": selectedRaw.ChannelDetailsJSON, "source_generated_at": selectedRaw.SourceGeneratedAt,
+		"version": gorm.Expr("version + 1"),
+	})
 	if result.Error != nil {
 		fail(c, http.StatusInternalServerError, result.Error)
 		return
@@ -1341,8 +1362,7 @@ func dailyAccountingRawSnapshotView(row storage.OHLaoDailyAccountingRawSnapshot)
 		status = "success"
 	}
 	return ohlaoDailyAccountingRawSnapshotView{
-		NextRetryAt: row.NextRetryAt,
-		ID:          row.ID, BusinessDate: row.BusinessDate, CustomerRevenue: row.CustomerRevenue,
+		ID: row.ID, BusinessDate: row.BusinessDate, CustomerRevenue: row.CustomerRevenue,
 		ChannelCost: row.ChannelCost, ExternalCost: row.ExternalCost,
 		AdministratorCost: row.AdministratorCost, ChannelMargin: dailyAccountingChannelMargin(row.CustomerRevenue, row.ChannelCost),
 		OperatingProfit: row.OperatingProfit, ProfitRate: profitRate(row.OperatingProfit, row.CustomerRevenue),
@@ -1379,7 +1399,6 @@ func dailyAccountingLatestRawSnapshotView(row storage.OHLaoDailyAccountingRawSna
 	if row.LatestCollectedAt != nil && latest.CollectedAt.IsZero() {
 		latest.CollectedAt = *row.LatestCollectedAt
 	}
-	latest.NextRetryAt = row.NextRetryAt
 	return &latest
 }
 

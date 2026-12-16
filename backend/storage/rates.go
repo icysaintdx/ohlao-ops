@@ -447,6 +447,11 @@ func (r *Rates) UpsertChannelCostDaily(s *ChannelCostDaily) error {
 			First(&existing).Error; err != nil {
 			return err
 		}
+		// Counter samples can miss usage between the last scan and midnight.
+		// They may fill an empty day but must never replace a positive daily cost.
+		if s.Source == ChannelCostSourceBalanceReconciled && existing.Cost > dailyCostEpsilon {
+			return nil
+		}
 		// A successful usage-record import is immutable. If the upstream later
 		// removes its records, keep the locally observed result rather than
 		// replacing it with a guessed zero.
@@ -492,7 +497,7 @@ func (r *Rates) CaptureChannelUsageRecords(channelID uint, costDate string, reco
 	}
 	rows := make([]ChannelUsageRecord, 0, len(records))
 	for _, record := range records {
-		if record.UpstreamUsageID <= 0 || record.APIKeyID <= 0 || record.OccurredAt.IsZero() || record.OccurredAt.In(trendLocation).Format("2006-01-02") != costDate {
+		if record.UpstreamUsageID <= 0 || record.APIKeyID < 0 || record.OccurredAt.IsZero() || record.OccurredAt.In(trendLocation).Format("2006-01-02") != costDate {
 			return false, fmt.Errorf("invalid upstream usage record or capture date")
 		}
 		rows = append(rows, ChannelUsageRecord{ChannelID: channelID, UpstreamUsageID: record.UpstreamUsageID, APIKeyID: record.APIKeyID, CostDate: costDate, OccurredAt: record.OccurredAt, ActualCost: record.ActualCost, Cost: record.Cost, CapturedAt: capturedAt})
@@ -532,6 +537,15 @@ func (r *Rates) CaptureChannelUsageRecords(channelID uint, costDate string, reco
 		return nil
 	})
 	return created, err
+}
+
+func (r *Rates) FindChannelCostDaily(channelID uint, date string) (*ChannelCostDaily, error) {
+	var row ChannelCostDaily
+	err := r.db.Where("channel_id = ? AND cost_date = ?", channelID, date).First(&row).Error
+	if err == gorm.ErrRecordNotFound {
+		return nil, nil
+	}
+	return &row, err
 }
 
 func (r *Rates) FindChannelUsageCapture(channelID uint, date string) (*ChannelUsageCapture, error) {

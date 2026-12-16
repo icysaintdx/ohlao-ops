@@ -268,8 +268,8 @@ func ohlaoFetchModelPlaza(ctx context.Context, d *Deps, channel *storage.Channel
 	}
 	session, sessErr := d.ChannelSvc.EnsureSession(channelCtx, channel, resolved, conn)
 	if sessErr != nil {
-		// NewAPI 的 /api/pricing 是公开接口，凭据过期不应阻断模型广场抓取。
-		if channel.Type != storage.ChannelTypeNewAPI {
+		// NewAPI 的 /api/pricing 与 Sub2API 的 /api/v1/model-plaza 多为公开接口，凭据过期不应阻断抓取。
+		if channel.Type != storage.ChannelTypeNewAPI && channel.Type != storage.ChannelTypeSub2API {
 			return nil, sessErr
 		}
 		session = nil

@@ -768,6 +768,14 @@ func (s *Service) DetectTokenKind(c *storage.Channel) string {
 		if strings.TrimSpace(cred.AccessToken) != "" {
 			return "access_token"
 		}
+	case storage.ChannelTypeWeixiang:
+		var cred WeixiangTokenCredential
+		if json.Unmarshal([]byte(raw), &cred) != nil {
+			return ""
+		}
+		if strings.TrimSpace(cred.APIKey) != "" {
+			return "api_key"
+		}
 	}
 	return ""
 }

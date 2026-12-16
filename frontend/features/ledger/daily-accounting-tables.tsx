@@ -25,7 +25,12 @@ import type {
 import {
   accountingDifferenceEpsilon,
   accountingValuesDiffer,
+  amountsDiffer,
+  canAdoptAccount,
+  canManuallyAdoptRaw,
+  comparisonAccount,
   displayDate,
+  humanizeCollectionError,
   percent,
 } from "@/features/ledger/daily-accounting-helpers"
 
@@ -79,20 +84,10 @@ export function PendingDatesCard({
                     {failedAttempt ? (
                       <details className="mt-1 text-xs text-muted-foreground">
                         <summary className="cursor-pointer">{relativeTime(failedAttempt.collected_at)} · 查看失败详情</summary>
-                        <p className="mt-1 break-words">{failedAttempt.collection_error || "原始账采集失败"}</p>
+                        <p className="mt-1 break-words text-warning" title={failedAttempt.collection_error}>
+                          {humanizeCollectionError(failedAttempt.collection_error) || "原始账采集失败"}
+                        </p>
                       </details>
-                    ) : null}
-                    {failedAttempt?.next_retry_at ? (
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        后台下次补采：{formatShanghaiTime(failedAttempt.next_retry_at, {
-                          year: "numeric",
-                          month: "2-digit",
-                          day: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                          second: "2-digit",
-                        })}
-                      </p>
                     ) : null}
                   </TableCell>
                   <TableCell className="w-48 pr-4 text-right align-top">
@@ -129,7 +124,7 @@ export interface ClosedClosuresTableCardProps {
   onManualDateChange: (date: string) => void
   onCollectDay: (date: string, recompute?: boolean) => void
   onRetryDay: (date: string) => void
-  onAdoptRaw: (item: OHLaoDailyAccountingClosure) => void
+  onAdoptRaw: (item: OHLaoDailyAccountingClosure, source: "frozen" | "latest") => void
   onOpenDetails: (item: OHLaoDailyAccountingClosure) => void
   onExport: () => void
 }
@@ -210,7 +205,8 @@ export function ClosedClosuresTableCard({
               const mismatch = accountingValuesDiffer(item)
               const frozenRaw = item.raw_snapshot
               const latestRaw = item.latest_raw_snapshot
-              const raw = latestRaw ?? frozenRaw
+              const raw = comparisonAccount(item)
+              const usingLatestBaseline = Boolean(raw && latestRaw && raw === latestRaw && raw !== frozenRaw)
               const collectingThisRaw = retryingDate === item.business_date
               const adoptingThisRaw = adoptingRawID === item.id
               return (
@@ -219,19 +215,24 @@ export function ClosedClosuresTableCard({
                     <p className="font-medium">{item.business_date}</p>
                     <p className="text-xs text-muted-foreground">核对账 {relativeTime(item.updated_at)}</p>
                     {!raw ? (
-                      <Badge variant="outline" className="mt-1 h-5 text-[0.75rem] text-muted-foreground">待采原始账</Badge>
+                      <Badge variant="outline" className="mt-1 h-5 text-[0.75rem] text-muted-foreground">{frozenRaw ? "首采失败" : "待采原始账"}</Badge>
                     ) : mismatch ? (
                       <Badge variant="outline" className="mt-1 h-5 border-danger/40 bg-danger/5 text-[0.75rem] text-danger">
                         <AlertTriangle className="mr-1 size-3" />数据不一致
                       </Badge>
                     ) : (
-                      <Badge variant="outline" className="mt-1 h-5 border-success/30 text-[0.75rem] text-success">
-                        <CheckCircle2 className="mr-1 size-3" />两账一致
+                      <Badge
+                        variant="outline"
+                        className="mt-1 h-5 border-success/30 text-[0.75rem] text-success"
+                        title={usingLatestBaseline ? "首采部分失败，已按最新完整重采结果核对一致" : undefined}
+                      >
+                        <CheckCircle2 className="mr-1 size-3" />{usingLatestBaseline ? "补采已一致" : "两账一致"}
                       </Badge>
                     )}
-                    {latestRaw ? (
-                      <p className="mt-1 whitespace-normal break-words text-[0.75rem] text-brand">
-                        冻结 {frozenRaw ? relativeTime(frozenRaw.collected_at) : "-"} · 最新重采 {relativeTime(latestRaw.collected_at)}
+                    {frozenRaw ? (
+                      <p className="mt-1 whitespace-normal text-[0.75rem] text-muted-foreground" title={frozenRaw.collection_error}>
+                        首采 {formatShanghaiTime(frozenRaw.collected_at, { month: "2-digit", day: "2-digit" })}
+                        {frozenRaw.collection_status === "partial" ? " · 部分失败" : null}
                       </p>
                     ) : null}
                   </TableCell>
@@ -252,10 +253,10 @@ export function ClosedClosuresTableCard({
                         className="h-7 gap-1 px-2 text-xs"
                         onClick={() => onRetryDay(item.business_date)}
                         disabled={retryingDate != null || adoptingRawID != null}
-                        title={raw ? "重采原始账：补采明细并校验完整性；保留已确认账目，差异由管理员核对" : "采集原始账：补充原始渠道数据并校验完整性"}
+                        title={frozenRaw ? "手动重采，保留冻结原始账和核对账" : "采集原始账"}
                       >
                         {collectingThisRaw ? <LoaderCircle className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-                        {collectingThisRaw ? "采集中" : raw ? "重采" : "采集"}
+                        {collectingThisRaw ? "采集中" : frozenRaw ? "重采" : "采集"}
                       </Button>
                       <Button
                         variant="outline"
@@ -267,16 +268,25 @@ export function ClosedClosuresTableCard({
                       >
                         <Calculator className="size-3.5" />重算
                       </Button>
-                      {raw && mismatch ? (
+                      {mismatch && (canAdoptAccount(raw) || canManuallyAdoptRaw(raw)) ? (
                         <Button
                           variant="outline"
                           size="sm"
                           className="h-7 gap-1 border-danger/30 px-2 text-xs text-danger hover:text-danger"
-                          onClick={() => onAdoptRaw(item)}
+                          onClick={() => onAdoptRaw(item, usingLatestBaseline ? "latest" : "frozen")}
                           disabled={retryingDate != null || adoptingRawID != null}
-                          title="采用原始账替换当前已确认日账"
+                          title={
+                            canAdoptAccount(raw)
+                              ? (usingLatestBaseline ? "采用完整重采结果替换当前已确认日账" : "采用原始账替换当前已确认日账")
+                              : "警告：首采采集不完整，点击将用残缺首采覆盖当前已确认日账，请先重采核对"
+                          }
                         >
-                          <ArrowRightLeft className="size-3.5" />{adoptingThisRaw ? "替换中" : "采用"}
+                          <ArrowRightLeft className="size-3.5" />
+                          {adoptingThisRaw
+                            ? "替换中"
+                            : canAdoptAccount(raw)
+                              ? (usingLatestBaseline ? "采用重采账" : "采用冻结账")
+                              : "用残缺首采覆盖"}
                         </Button>
                       ) : null}
                       <Button
@@ -291,31 +301,35 @@ export function ClosedClosuresTableCard({
                       </Button>
                     </div>
                     {collectingThisRaw ? <p className="mt-1 break-words text-right text-xs text-muted-foreground">{retryPhase}</p> : null}
-                    {raw?.next_retry_at && raw.collection_status !== "success" ? (
-                      <p className="mt-1 break-words text-right text-xs text-muted-foreground">
-                        后台下次补采：{formatShanghaiTime(raw.next_retry_at, {
-                          year: "numeric",
-                          month: "2-digit",
-                          day: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                          second: "2-digit",
-                        })}
-                      </p>
+                    {frozenRaw?.collection_error ? (
+                      <details className="mt-1 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer" title={frozenRaw.collection_error}>
+                          首采详情 · 已校验 {frozenRaw.verified_channels} 个渠道
+                        </summary>
+                        <p className="mt-1 break-words text-warning">{humanizeCollectionError(frozenRaw.collection_error)}</p>
+                      </details>
                     ) : null}
-                    {raw ? (
-                      <p
-                        className={cn("mt-1.5 line-clamp-2 break-words text-right text-[0.75rem]", raw.warning_channels > 0 || raw.collection_status === "failed" ? "text-warning" : "text-muted-foreground")}
-                        title={`${latestRaw ? "最新重采" : "冻结原始账"} ${relativeTime(raw.collected_at)} · 校验 ${raw.verified_channels} · 注意 ${raw.warning_channels}${raw.collection_status === "failed" ? " · 失败" : raw.collection_status === "partial" ? " · 部分失败" : ""}`}
-                      >
-                        {latestRaw ? "最新重采" : "冻结原始账"} {relativeTime(raw.collected_at)} · 校验 {raw.verified_channels} · 注意 {raw.warning_channels}
-                        {raw.collection_status === "failed" ? " · 失败" : raw.collection_status === "partial" ? " · 部分失败" : ""}
-                      </p>
-                    ) : null}
-                    {latestRaw?.collection_error ? (
-                      <p className="mt-1 line-clamp-2 break-words text-right text-[0.75rem] text-warning" title={latestRaw.collection_error}>
-                        {latestRaw.collection_error}
-                      </p>
+                    {latestRaw ? (
+                      <details className="mt-1 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer" title={latestRaw.collection_error}>
+                          最新重采 {relativeTime(latestRaw.collected_at)} · {canAdoptAccount(latestRaw) ? "成功" : canManuallyAdoptRaw(latestRaw) ? "部分失败，待确认" : "失败"}
+                        </summary>
+                        {latestRaw.collection_error ? <p className="mt-1 break-words text-warning">{humanizeCollectionError(latestRaw.collection_error)}</p> : null}
+                        <div className="mt-1 space-y-1">
+                          <p>客户收入 {money(latestRaw.customer_revenue, { precise: true })}</p>
+                          <p>渠道成本 {money(latestRaw.channel_cost, { precise: true })}</p>
+                          <p>外购成本 {money(latestRaw.external_cost, { precise: true })}</p>
+                          <p>管理员使用 {money(latestRaw.administrator_cost, { precise: true })}</p>
+                          <p>最终利润 {money(latestRaw.operating_profit, { precise: true })}</p>
+                          {amountsDiffer(item, latestRaw) ? (
+                            canAdoptAccount(latestRaw) || canManuallyAdoptRaw(latestRaw) ? (
+                              <Button variant="outline" size="sm" onClick={() => onAdoptRaw(item, "latest")} disabled={retryingDate != null || adoptingRawID != null}>
+                                <ArrowRightLeft className="size-3.5" />{adoptingThisRaw ? "替换中" : canAdoptAccount(latestRaw) ? "采用重采结果" : "人工确认采用重采"}
+                              </Button>
+                            ) : null
+                          ) : <p>与核对账一致</p>}
+                        </div>
+                      </details>
                     ) : null}
                   </TableCell>
                 </TableRow>
@@ -344,7 +358,7 @@ function AccountingComparisonCell({
   tone?: "default" | "brand" | "success" | "danger"
   strong?: boolean
 }) {
-  const difference = raw == null ? null : raw - confirmed
+  const difference = raw == null ? null : confirmed - raw
   const differs = difference != null && Math.abs(difference) > accountingDifferenceEpsilon
   return (
     <TableCell className="px-2.5 text-right align-top font-mono">
@@ -354,7 +368,7 @@ function AccountingComparisonCell({
       <p className="mt-1 text-[0.75rem] text-muted-foreground">原始 {raw == null ? "-" : money(raw, { precise: true })}</p>
       {differs ? (
         <p className="text-[0.75rem] font-semibold text-danger">
-          差额 {difference > 0 ? "+" : ""}{money(difference, { precise: true })}
+          较原始 {difference > 0 ? "+" : ""}{money(difference, { precise: true })}
         </p>
       ) : raw != null ? (
         <p className="text-[0.75rem] text-success">一致</p>

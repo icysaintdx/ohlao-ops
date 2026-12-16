@@ -43,9 +43,10 @@ type Scheduler struct {
 	securityGuard     func(context.Context) error
 	securityGuardMu   sync.Mutex
 	securityGuardBusy bool
-	modelPlazaSync    func(context.Context) error
-	modelPlazaMu      sync.Mutex
-	modelPlazaRunning bool
+	modelPlazaSync      func(context.Context) error
+	modelPlazaMu        sync.Mutex
+	modelPlazaRunning   bool
+	modelPlazaBootTimer *time.Timer
 	autopilot         func(context.Context) error
 	autopilotMu       sync.Mutex
 	autopilotBusy     bool
@@ -205,15 +206,15 @@ func (s *Scheduler) Start() error {
 			return err
 		}
 		// 启动后先补跑一次，避免刚重启的实例要等到下一个周期才有数据。
-		time.AfterFunc(45*time.Second, s.runModelPlazaSync)
+		s.modelPlazaMu.Lock()
+		if s.modelPlazaBootTimer != nil {
+			s.modelPlazaBootTimer.Stop()
+		}
+		s.modelPlazaBootTimer = time.AfterFunc(45*time.Second, s.runModelPlazaSync)
+		s.modelPlazaMu.Unlock()
 	}
 	if s.rateGuard != nil && s.cfg.RateGuardCron != "" {
 		if _, err := s.cron.AddFunc(s.cfg.RateGuardCron, s.runRateGuard); err != nil {
-			return err
-		}
-	}
-	if s.cfg.DailyReconcileCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.DailyReconcileCron, s.runDailyReconciliation); err != nil {
 			return err
 		}
 	}
@@ -265,7 +266,6 @@ func (s *Scheduler) Start() error {
 		"rateCron", s.cfg.RateCron,
 		"rateGuardCron", s.cfg.RateGuardCron,
 		"modelPlazaCron", s.cfg.ModelPlazaCron,
-		"dailyReconcileCron", s.cfg.DailyReconcileCron,
 		"dailyAccountingCron", s.cfg.DailyAccountingCron,
 		"retentionCron", s.cfg.Retention.Cron,
 		"usageRecordsCleanupCron", s.cfg.Retention.UsageRecordsCleanupCron,
@@ -344,6 +344,12 @@ func (s *Scheduler) Stop() {
 	if s == nil {
 		return
 	}
+	s.modelPlazaMu.Lock()
+	if s.modelPlazaBootTimer != nil {
+		s.modelPlazaBootTimer.Stop()
+		s.modelPlazaBootTimer = nil
+	}
+	s.modelPlazaMu.Unlock()
 	s.runCtxMu.Lock()
 	cancel := s.runCancel
 	s.runCtxMu.Unlock()
@@ -393,11 +399,6 @@ func (s *Scheduler) runSecurityGuard() {
 func (s *Scheduler) runBalance() {
 	ctx, cancel := s.newJobContext(5 * time.Minute)
 	defer cancel()
-	defer func() {
-		if ctx.Err() == nil {
-			s.runDailyReconciliation()
-		}
-	}()
 	s.monitor.ScanAllBalances(ctx)
 	if ctx.Err() != nil {
 		return
@@ -451,7 +452,7 @@ func (s *Scheduler) runRateGuard() {
 }
 
 func (s *Scheduler) runModelPlazaSync() {
-	if s.modelPlazaSync == nil {
+	if s.modelPlazaSync == nil || s.Stopped() {
 		return
 	}
 	s.modelPlazaMu.Lock()
@@ -473,43 +474,33 @@ func (s *Scheduler) runModelPlazaSync() {
 	// 8 个上游串行抓取，每个最长 2 分钟，整体给足 10 分钟。
 	ctx, cancel := s.newJobContext(10 * time.Minute)
 	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
 	if err := s.modelPlazaSync(ctx); err != nil && s.log != nil {
 		s.log.Warn("model plaza sync run failed", "err", err)
 	}
 }
 
-func (s *Scheduler) runDailyReconciliation() {
-	if !s.dailyAccountingMu.TryLock() {
+func (s *Scheduler) runDailyAccounting() {
+	if s.dailyAccounting == nil || !s.dailyAccountingMu.TryLock() {
 		return
 	}
 	defer s.dailyAccountingMu.Unlock()
 	ctx, cancel := s.newJobContext(15 * time.Minute)
 	defer cancel()
-	dates, err := s.rates.DueAccountingDates(ctx, time.Now())
+	date, due, err := s.rates.PendingDailyFreeze(ctx, time.Now())
 	if err != nil {
-		s.log.Warn("load accounting retry dates failed", "err", err)
+		s.log.Warn("check daily freeze failed", "err", err)
 		return
 	}
-	for _, date := range dates {
-		if ctx.Err() != nil {
-			return
-		}
-		collectionErr := s.monitor.CaptureDailyReconciliation(ctx, date.AddDate(0, 0, 1))
-		if s.dailyAccounting != nil {
-			if err := s.dailyAccounting(ctx, date, collectionErr); err != nil {
-				s.log.Warn("daily accounting capture failed", "date", date, "err", err)
-			}
-		} else if collectionErr != nil {
-			s.log.Warn("daily reconciliation failed", "date", date, "err", collectionErr)
-		}
-	}
-}
-
-func (s *Scheduler) runDailyAccounting() {
-	if s.dailyAccounting == nil {
+	if !due || ctx.Err() != nil {
 		return
 	}
-	s.runDailyReconciliation()
+	collectionErr := s.monitor.CaptureDailyReconciliation(ctx, date.AddDate(0, 0, 1))
+	if err := s.dailyAccounting(ctx, date, collectionErr); err != nil {
+		s.log.Warn("daily accounting capture failed", "date", date, "err", err)
+	}
 }
 
 func (s *Scheduler) hasRetention() bool {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,7 +78,9 @@ func (s *Service) ScanAllBalances(ctx context.Context) {
 		}
 		if connector.ChannelType(c.Type) == connector.TypeSub2API {
 			date := time.Now().In(time.FixedZone("Asia/Shanghai", 8*60*60)).Format("2006-01-02")
-			if err := s.captureDailyReconciliation(channelCtx, &c, date); err != nil {
+			recCtx, recCancel := context.WithTimeout(ctx, 300*time.Second)
+			defer recCancel()
+			if err := s.captureDailyReconciliation(recCtx, &c, date); err != nil {
 				s.log.Warn("capture open-day usage failed; retained pages will be retried", "channel", c.Name, "err", err)
 			}
 		}
@@ -95,7 +98,7 @@ func (s *Service) CaptureDailyReconciliation(ctx context.Context, boundary time.
 	var failures []error
 	var mu sync.Mutex
 	s.scanChannels(ctx, list, func(c storage.Channel) {
-		channelCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		channelCtx, cancel := context.WithTimeout(ctx, 300*time.Second)
 		defer cancel()
 		current, err := s.channels.FindByID(c.ID)
 		if err == nil && !current.MonitorEnabled {
@@ -174,44 +177,30 @@ func (s *Service) captureDailyReconciliation(ctx context.Context, c *storage.Cha
 		return errors.Join(upstreamErr, err)
 	}
 
-	// Persist each validated page so a timeout on a later page cannot erase the
-	// evidence already collected. The daily summary below verifies completeness.
-	if collector, ok := conn.(connector.UsageRecordCollector); ok {
-		err := collector.CollectUsageRecordsForRange(ctx, resolved, session, start, end, func(page []connector.UsageRecord) error {
-			records := make([]storage.UsageRecordInput, 0, len(page))
-			for _, record := range page {
-				records = append(records, storage.UsageRecordInput{UpstreamUsageID: record.UpstreamID, APIKeyID: record.APIKeyID, OccurredAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: record.Cost})
-			}
-			_, err := s.rates.CaptureChannelUsageRecords(c.ID, previousDate, records, time.Now())
-			return err
-		})
-		if err != nil {
-			upstreamErr = errors.Join(upstreamErr, err)
-		}
-	} else {
-		upstreamErr = errors.Join(upstreamErr, fmt.Errorf("connector does not support paged usage capture"))
-	}
-
+	// Prefer the single-request authoritative upstream usage stats aggregate so
+	// high-volume Sub2API sites with small max page sizes (e.g. 50 rows/page) do
+	// not get hammered with hundreds of paginated requests and trip HTTP 429.
+	var statsFallbackErr error
 	if statsGetter, ok := conn.(connector.UsagePageStatsGetter); ok {
 		stats, statsErr := statsGetter.GetUsagePageStatsForRange(ctx, resolved, session, start, end)
-		if statsErr != nil {
-			if upstreamErr == nil {
-				upstreamErr = fmt.Errorf("collect usage page stats: %w", statsErr)
+		if statsErr == nil && stats != nil {
+			existing, capErr := s.rates.FindChannelUsageCapture(c.ID, previousDate)
+			if capErr != nil {
+				return capErr
 			}
-		} else if stats == nil {
-			if upstreamErr == nil {
-				upstreamErr = fmt.Errorf("empty usage page stats response")
+			if existing != nil && existing.Cost >= 0.01 && stats.Requests == 0 && stats.ActualCost <= 0.0000001 {
+				return errors.Join(upstreamErr, fmt.Errorf("上游返回零消费，与本地已采明细不一致（本地 %d 条 / %.6f），保留本地账目", existing.RecordCount, existing.Cost))
 			}
-		} else {
-			capture, captureErr := s.rates.FindChannelUsageCapture(c.ID, previousDate)
-			if captureErr != nil {
-				return captureErr
+			existingDaily, dailyErr := s.rates.FindChannelCostDaily(c.ID, previousDate)
+			if dailyErr != nil {
+				return dailyErr
 			}
-			if capture != nil && (capture.RecordCount != stats.Requests || math.Abs(capture.Cost-stats.ActualCost) > 0.00001) {
-				return errors.Join(upstreamErr, fmt.Errorf("上游统计与本地明细不一致（钱包扣款）：本地 %d 条 / %.6f，上游 %d 条 / %.6f", capture.RecordCount, capture.Cost, stats.Requests, stats.ActualCost))
+			if existingDaily != nil && existingDaily.Cost >= 0.01 && stats.Requests == 0 && stats.ActualCost <= 0.0000001 {
+				return errors.Join(upstreamErr, fmt.Errorf("上游返回零消费，与本地已记录日成本不一致（本地 %.6f），保留本地账目", existingDaily.Cost))
 			}
-			if capture == nil && (stats.Requests > 0 || stats.Cost > 0.0000001) {
-				upstreamErr = errors.Join(upstreamErr, fmt.Errorf("上游有消费，但明细尚未采齐"))
+			todayLabel := time.Now().In(loc).Format("2006-01-02")
+			if previousDate < todayLabel && existingDaily != nil && existingDaily.Cost >= 1.0 && stats.Cost > 0 && stats.Cost < existingDaily.Cost*0.9 && existingDaily.Cost-stats.Cost >= 1.0 {
+				return errors.Join(upstreamErr, fmt.Errorf("上游返回成本（%.4f）显著低于本地已记录日成本（%.4f），疑似上游已清理历史日志，保留本地账目", stats.Cost, existingDaily.Cost))
 			}
 			if err := s.rates.UpsertChannelCostDaily(&storage.ChannelCostDaily{
 				ChannelID: c.ID, CostDate: previousDate, Cost: stats.Cost,
@@ -221,6 +210,40 @@ func (s *Service) captureDailyReconciliation(ctx context.Context, c *storage.Cha
 			}
 			return upstreamErr
 		}
+		if statsErr != nil {
+			var statusErr *connector.HTTPStatusErr
+			if errors.As(statsErr, &statusErr) && statusErr.StatusCode == http.StatusTooManyRequests {
+				return errors.Join(upstreamErr, fmt.Errorf("collect usage page stats: %w", statsErr))
+			}
+			statsFallbackErr = fmt.Errorf("collect usage page stats: %w", statsErr)
+		} else {
+			statsFallbackErr = fmt.Errorf("empty usage page stats response")
+		}
+	}
+
+	// Fall back to paginated usage capture only when the upstream does not expose
+	// (or temporarily failed without 429 on) the aggregate usage stats endpoint.
+	if collector, ok := conn.(connector.UsageRecordCollector); ok {
+		collectCtx := ctx
+		if existing, capErr := s.rates.FindChannelUsageCapture(c.ID, previousDate); capErr == nil && existing != nil && existing.RecordCount > 0 {
+			collectCtx = connector.WithUsageRecordResumeOffset(ctx, existing.RecordCount)
+		}
+		err := collector.CollectUsageRecordsForRange(collectCtx, resolved, session, start, end, func(page []connector.UsageRecord) error {
+			records := make([]storage.UsageRecordInput, 0, len(page))
+			for _, record := range page {
+				records = append(records, storage.UsageRecordInput{UpstreamUsageID: record.UpstreamID, APIKeyID: record.APIKeyID, OccurredAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: record.Cost})
+			}
+			_, err := s.rates.CaptureChannelUsageRecords(c.ID, previousDate, records, time.Now())
+			return err
+		})
+		if err == nil {
+			return upstreamErr
+		}
+		upstreamErr = errors.Join(upstreamErr, statsFallbackErr, err)
+	} else if statsFallbackErr != nil {
+		upstreamErr = errors.Join(upstreamErr, statsFallbackErr)
+	} else {
+		upstreamErr = errors.Join(upstreamErr, fmt.Errorf("connector does not support usage stats or paged usage capture"))
 	}
 
 	cost, complete, err := s.rates.TodayCostDelta(c.ID, start, end)
@@ -359,6 +382,22 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 		_ = s.channels.SetLastError(c.ID, err.Error())
 		return err
 	}
+	if res.TotalRecharged != nil && *res.TotalRecharged >= 0 && !math.IsNaN(*res.TotalRecharged) && !math.IsInf(*res.TotalRecharged, 0) {
+		bal := res.Balance
+		used := math.Max(*res.TotalRecharged-bal, 0)
+		_ = s.rates.UpsertChannelRechargeTotal(c.ID, 0, *res.TotalRecharged, sampledAt)
+		_, _ = s.rates.RecordChannelRechargeSnapshot(&storage.ChannelRechargeSnapshot{
+			ChannelID:     c.ID,
+			ChannelName:   c.Name,
+			TotalAmount:   *res.TotalRecharged,
+			Balance:       &bal,
+			ConsumedTotal: &used,
+			ObservedItems: 1,
+			Source:        "user_profile_total",
+			Complete:      true,
+			SampledAt:     sampledAt,
+		})
+	}
 	progress.OK(ctx, progress.StageBalance, fmt.Sprintf("当前余额 %.4f", res.Balance),
 		map[string]any{"balance": res.Balance})
 
@@ -399,16 +438,101 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 	progress.OK(ctx, progress.StageCost, fmt.Sprintf("今日 %0.4f / 累计 %0.4f", costRes.TodayCost, costRes.TotalCost),
 		map[string]any{"today_cost": costRes.TodayCost, "total_cost": costRes.TotalCost})
 
-	if s.dispatcher != nil {
-		policy := s.dispatcher.Policy()
-		if policy.BalanceLowEnabled {
-			if msg, ok := balanceRiskMessage(c, res.Balance); ok {
-				_ = s.dispatcher.Dispatch(ctx, msg)
-			}
-		}
-	}
+	s.handleBalanceAlertState(ctx, c, res.Balance)
 	s.checkBalanceBurnRate(ctx, c, res.Balance, sampledAt)
 	return nil
+}
+
+// balanceAlertStateFor 把余额映射到 ok / low / exhausted 三态。
+func balanceAlertStateFor(c *storage.Channel, balance float64) string {
+	if balance <= 0 {
+		return "exhausted"
+	}
+	if c != nil && c.BalanceThreshold > 0 && balance < c.BalanceThreshold {
+		return "low"
+	}
+	return "ok"
+}
+
+// handleBalanceAlertState 仅在低余额状态迁移时通知，避免持续低余额每小时重复报警。
+func balanceTransitionNeedsNotify(previous, next string) bool {
+	if previous == "" {
+		previous = "ok"
+	}
+	if previous == next {
+		return false
+	}
+	switch next {
+	case "exhausted":
+		return true
+	case "low":
+		return previous != "exhausted"
+	case "ok":
+		return previous == "low" || previous == "exhausted"
+	}
+	return false
+}
+
+func (s *Service) handleBalanceAlertState(ctx context.Context, c *storage.Channel, balance float64) {
+	if s == nil || s.dispatcher == nil || c == nil {
+		return
+	}
+	policy := s.dispatcher.Policy()
+	if !policy.BalanceLowEnabled {
+		return
+	}
+	next := balanceAlertStateFor(c, balance)
+	recorded := strings.TrimSpace(c.BalanceAlertState)
+	previous := recorded
+	if previous == "" {
+		// 升级前没有状态字段时按 ok 处理（部署后会用一次性回填校准现有渠道）。
+		previous = "ok"
+	}
+	if previous == next {
+		if recorded == "" {
+			_ = s.channels.UpdateBalanceAlertState(c.ID, next)
+			c.BalanceAlertState = next
+		}
+		return
+	}
+	if balanceTransitionNeedsNotify(previous, next) {
+		var msg notify.Message
+		if next == "ok" {
+			msg = balanceRecoveredMessage(c, balance)
+		} else if m, ok := balanceRiskMessage(c, balance); ok {
+			msg = m
+		} else {
+			msg = notify.Message{Event: storage.EventBalanceLow, ChannelID: c.ID, Subject: fmt.Sprintf("%s 余额不足", c.Name), Body: fmt.Sprintf("渠道：%s\n当前余额：%.4f", c.Name, balance)}
+		}
+		sent, err := s.dispatcher.DispatchWithStats(ctx, msg)
+		if err != nil {
+			if s.log != nil {
+				s.log.Warn("dispatch balance alert failed", "channel", c.Name, "err", err, "state", next)
+			}
+			return
+		}
+		if sent <= 0 {
+			// 静默时段/端口未订阅/冷却命中：不落状态，下一轮会重试。
+			return
+		}
+	}
+	if err := s.channels.UpdateBalanceAlertState(c.ID, next); err != nil {
+		if s.log != nil {
+			s.log.Warn("update balance alert state", "channel", c.Name, "err", err)
+		}
+		return
+	}
+	c.BalanceAlertState = next
+}
+
+func balanceRecoveredMessage(c *storage.Channel, balance float64) notify.Message {
+	msg := notify.Message{
+		Event:     storage.EventBalanceLow,
+		ChannelID: c.ID,
+		Subject:   fmt.Sprintf("%s 余额已恢复", c.Name),
+		Body:      fmt.Sprintf("渠道：%s\n当前余额：%.4f\n提醒阈值：%.4f", c.Name, balance, c.BalanceThreshold),
+	}
+	return msg
 }
 
 func balanceRiskMessage(c *storage.Channel, balance float64) (notify.Message, bool) {

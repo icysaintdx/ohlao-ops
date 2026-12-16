@@ -202,8 +202,8 @@ func (s *UpstreamModels) List(filter UpstreamModelFilter) ([]UpstreamModel, int6
 		query = query.Where("billing_kind = ?", billing)
 	}
 	if keyword := strings.TrimSpace(filter.Query); keyword != "" {
-		like := "%" + keyword + "%"
-		query = query.Where("model_name LIKE ? OR description LIKE ? OR vendor LIKE ?", like, like, like)
+		like := "%" + strings.ToLower(keyword) + "%"
+		query = query.Where("LOWER(model_name) LIKE ? OR LOWER(description) LIKE ? OR LOWER(vendor) LIKE ?", like, like, like)
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {

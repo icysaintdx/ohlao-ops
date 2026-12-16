@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Boxes, Download, RefreshCw, Search, Tags } from "lucide-react"
+import { Boxes, Download, RefreshCw, Tags } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -333,7 +333,7 @@ function PriceCell({ row }: { row: UpstreamModelRow }) {
     <td className="min-w-[250px] px-3 py-2 align-top">
       <div className="space-y-1">
         {direct.length ? (
-          <div className="space-y-0.5 font-medium text-emerald-700">
+          <div className="space-y-0.5 font-medium text-success">
             {direct.map((line) => (
               <div key={line}>{line}</div>
             ))}
@@ -485,9 +485,9 @@ export function ModelPlazaPage() {
         }
       />
 
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+      <div className="ops-surface flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[var(--ui-radius)] border px-3 py-1.5 text-xs text-muted-foreground">
         <span className="flex items-center gap-1.5">
-          <span className={cn("inline-block h-2 w-2 rounded-full", autoSync?.enabled ? "bg-emerald-500" : "bg-muted-foreground/40")} />
+          <span className={cn("inline-block h-2 w-2 rounded-full", autoSync?.enabled ? "bg-success" : "bg-muted-foreground/40")} />
           {autoSync?.enabled ? `自动抓取已开启${autoSync.intervalText ? ` · ${autoSync.intervalText}` : ""}` : "自动抓取未开启"}
         </span>
         <span>
@@ -500,7 +500,7 @@ export function ModelPlazaPage() {
         </span>
         {autoSync?.lastSaved ? <span>写入 {autoSync.lastSaved} 条</span> : null}
         {autoSync?.lastError ? (
-          <span className="max-w-[520px] truncate text-amber-700" title={autoSync.lastError}>
+          <span className="max-w-[520px] truncate text-warning" title={autoSync.lastError}>
             部分渠道失败：{autoSync.lastError}
           </span>
         ) : null}
@@ -515,7 +515,7 @@ export function ModelPlazaPage() {
 
       {error ? <ErrorAlert message={error} /> : null}
 
-      <Card>
+      <Card className="ops-surface rounded-[var(--ui-panel-radius)] border shadow-none">
         <CardContent className="space-y-3 pt-4">
           <div className="flex flex-wrap items-center gap-2">
             <select
@@ -583,17 +583,15 @@ export function ModelPlazaPage() {
               ))}
             </select>
 
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
-              <SearchInput
-                value={keyword}
-                placeholder="搜模型 / 厂商 / 说明"
-                onChange={(value) => {
-                  setKeyword(value)
-                  setPage(0)
-                }}
-              />
-            </div>
+            <SearchInput
+              value={keyword}
+              placeholder="搜模型 / 厂商 / 说明"
+              className="w-56"
+              onChange={(value) => {
+                setKeyword(value)
+                setPage(0)
+              }}
+            />
 
             <div className="ml-auto text-sm text-muted-foreground">
               共 {total} 条 · 第 {page + 1} / {pages} 页

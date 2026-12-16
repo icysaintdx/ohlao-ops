@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Link, useInRouterContext } from "react-router-dom"
 import {
   AlertTriangle,
   Bot,
   Check,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
+  Lock,
   Mail,
   Play,
   RotateCcw,
@@ -12,12 +15,15 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
+  Unlock,
   X,
 } from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { useConfirm } from "@/components/ui/confirm-dialog"
 import { DataPagination } from "@/components/ui/data-pagination"
 import { Input } from "@/components/ui/input"
 import { KpiMetricCard } from "@/components/ui/kpi-metric-card"
@@ -41,6 +47,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { apiFetch } from "@/lib/api"
+import { withAppBase } from "@/lib/base-path"
 import type {
   AutopilotMode,
   OHLaoAutopilotAction,
@@ -52,6 +59,7 @@ import { relativeTime } from "@/lib/format"
 import { usePageCommands, type PageContextCommand } from "@/lib/page-context-actions"
 import { cn } from "@/lib/utils"
 import { runViewTransition } from "@/lib/view-transition"
+import { costHintCategory, costHintSampleTime } from "./autopilot-cost-hints"
 
 const SEVERITY_BADGE: Record<string, string> = {
   p0: "border-danger/50 bg-danger/15 text-danger",
@@ -67,7 +75,7 @@ const MODE_OPTIONS: Array<{ value: AutopilotMode; label: string }> = [
 
 export type AutopilotWorkspaceTab = "pending" | "matrix" | "audit"
 type WorkspaceTab = AutopilotWorkspaceTab
-type PendingKindFilter = "all" | "cost_surge" | "single_provider" | "priority" | "cost_drag" | "other"
+type PendingKindFilter = "all" | "loss" | "low_margin" | "margin_observation" | "price_increase" | "legacy_cost" | "single_provider" | "priority" | "cost_drag" | "other"
 
 function policyModeExplanation(policy: OHLaoAutopilotPolicy): { tone: "muted" | "brand" | "warning"; text: string } {
   if (!policy.enabled) {
@@ -79,28 +87,85 @@ function policyModeExplanation(policy: OHLaoAutopilotPolicy): { tone: "muted" | 
   if (policy.mode === "observe") {
     return {
       tone: "muted",
-      text: "演练建议模式：仅扫描暗涨、倒挂与单点风险并推送待办，所有变更均由你人工一键采纳，随时可回滚。",
+      text: "演练建议模式，仅生成亏损、低毛利、上游涨价与单点风险提示，未自动执行变更。",
     }
   }
   if (policy.mode === "stop_loss") {
     return {
       tone: "brand",
-      text: `T0 自动止损生效中：实测暗涨（≥${policy.real_cost_min_samples} 样本且偏移 ≥${policy.real_cost_max_drift_pct}%）与上游确凿失效自动止损，10 分钟熔断上限 ${policy.blast_radius_max_per_10m} 次，官方故障期防误杀保护开启，每步均可一键回滚。`,
+      text: `T0 自动止损生效中，上游失效与策略成本亏损按已开启规则处理，10 分钟上限 ${policy.blast_radius_max_per_10m} 次。客户样本亏损、低毛利与涨价当前仅提示。`,
     }
   }
   return {
     tone: "warning",
-    text: `T1 自动止损 + 补位生效中：自动熔断亏损/失效源，并在独立上游不足 ${policy.min_unique_providers} 家时从已核准预备池自动补位，10 分钟熔断上限 ${policy.blast_radius_max_per_10m} 次，全程留痕可一键回滚。`,
+    text: `T1 自动止损 + 补位生效中，亏损或失效源按已开启规则处理，独立上游不足 ${policy.min_unique_providers} 家时从已核准预备池补位，10 分钟上限 ${policy.blast_radius_max_per_10m} 次。客户样本毛利与涨价当前仅提示。`,
   }
 }
 
 function pendingKindBucket(action: OHLaoAutopilotAction): Exclude<PendingKindFilter, "all"> {
+  const costCategory = costHintCategory(action)
+  if (costCategory) return costCategory
   const k = `${action.kind} ${action.title}`.toLowerCase()
-  if (k.includes("surge") || k.includes("暗涨") || k.includes("倒挂") && k.includes("亏")) return "cost_surge"
   if (k.includes("single_provider") || k.includes("单点")) return "single_provider"
   if (k.includes("priority") || k.includes("优先级")) return "priority"
   if (k.includes("cost_drag") || k.includes("贵杂")) return "cost_drag"
   return "other"
+}
+
+function parseActionOp(action: Pick<OHLaoAutopilotAction, "action_payload_json">): string {
+  try {
+    const parsed = JSON.parse(action.action_payload_json || "{}") as { op?: unknown }
+    return typeof parsed?.op === "string" ? parsed.op : ""
+  } catch {
+    return ""
+  }
+}
+
+function isExecutableAutopilotAction(action: OHLaoAutopilotAction): boolean {
+  if (action.kind === "upstream_removed" || Boolean(costHintCategory(action))) {
+    return false
+  }
+  const op = parseActionOp(action)
+  if (op === "single_provider_alert" || op === "arbitrage_review" || op === "cost_hint" || op === "price_hint") {
+    return false
+  }
+  if (action.kind === "arbitrage_opportunity") {
+    return false
+  }
+  return true
+}
+
+function advisoryActionDestination(action: OHLaoAutopilotAction): { to: string; label: string } | null {
+  const op = parseActionOp(action)
+  if (action.kind === "arbitrage_opportunity" || op === "arbitrage_review") {
+    return {
+      to: action.deep_link && action.deep_link.startsWith("/") ? action.deep_link : "/channels/keys",
+      label: "去密钥管理",
+    }
+  }
+  if (action.kind === "single_provider_risk" && op === "single_provider_alert") {
+    return {
+      to: "/channels/key-hub",
+      label: "去密钥池",
+    }
+  }
+  return null
+}
+
+function SafeNavLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
+  const inRouter = useInRouterContext()
+  if (inRouter) {
+    return (
+      <Link to={to} className={className}>
+        {children}
+      </Link>
+    )
+  }
+  return (
+    <a href={withAppBase(to)} className={className}>
+      {children}
+    </a>
+  )
 }
 
 const PENDING_PAGE_SIZES = [8, 15, 30]
@@ -115,13 +180,16 @@ export function AutopilotInboxPanel({
   initialTab?: AutopilotWorkspaceTab
   initialSeverity?: "all" | "p0" | "p1"
 }) {
+  const { confirm, dialog: confirmDialog } = useConfirm()
   const [overview, setOverview] = useState<OHLaoAutopilotOverview | null>(null)
   const [policyDraft, setPolicyDraft] = useState<OHLaoAutopilotPolicy | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [savingPolicy, setSavingPolicy] = useState(false)
   const [runningCycle, setRunningCycle] = useState(false)
+  const [clearingPending, setClearingPending] = useState(false)
   const [busyActionID, setBusyActionID] = useState<number | null>(null)
+  const [busyLockGroupID, setBusyLockGroupID] = useState<number | null>(null)
   const [sendingDigest, setSendingDigest] = useState<string | null>(null)
   const [policyExpanded, setPolicyExpanded] = useState(false)
   const [expandedActionIDs, setExpandedActionIDs] = useState<Record<number, boolean>>({})
@@ -208,7 +276,7 @@ export function AutopilotInboxPanel({
     try {
       const res = await apiFetch<OHLaoAutopilotRunResult>("/ohlao/autopilot/run", { method: "POST" })
       toast.success(
-        `巡检完成：自动执行 ${res.auto_applied_count} 项（暗涨熔断 ${res.real_cost_tripped} / 补位 ${res.standby_promoted}），新增待办 ${res.pending_created} 项`,
+        `巡检完成，自动执行 ${res.auto_applied_count} 项，新增提示与待办 ${res.pending_created} 项`,
       )
       await loadOverview(true)
     } catch (e) {
@@ -217,6 +285,34 @@ export function AutopilotInboxPanel({
       setRunningCycle(false)
     }
   }, [loadOverview])
+
+  const handleClearPending = useCallback(async () => {
+    const total = overview?.pending_actions.length ?? 0
+    if (total === 0) {
+      toast.info("当前没有待办建议")
+      return
+    }
+    const ok = await confirm({
+      title: `一键清理全部 ${total} 条待办建议？`,
+      description: "只把待办标记为忽略并静默 24 小时，不会修改任何上游或账号；已执行、回滚与审计记录都会保留。",
+      confirmLabel: "一键清理",
+      destructive: true,
+    })
+    if (!ok) return
+    setClearingPending(true)
+    try {
+      const res = await apiFetch<{ cleared: number; dismissed_until: string }>("/ohlao/autopilot/clear", {
+        method: "POST",
+        body: JSON.stringify({}),
+      })
+      toast.success(`已清理 ${res.cleared} 条待办建议，24 小时内不再重复生成`)
+      await loadOverview(true)
+    } catch (e) {
+      toast.error((e as Error).message || "清理待办失败")
+    } finally {
+      setClearingPending(false)
+    }
+  }, [confirm, loadOverview, overview?.pending_actions.length])
 
   const handleAction = useCallback(
     async (action: OHLaoAutopilotAction, op: "apply" | "rollback" | "dismiss") => {
@@ -333,6 +429,69 @@ export function AutopilotInboxPanel({
     [loadOverview, overview],
   )
 
+  const handleTogglePriorityLock = useCallback(
+    async (groupID: number, groupName: string, platform: string, nextLocked: boolean) => {
+      if (groupID <= 0) return
+      const snapshot = overview
+      setBusyLockGroupID(groupID)
+      setOverview((prev) => {
+        if (!prev) return prev
+        const remainingPending = nextLocked
+          ? prev.pending_actions.filter((item) => !(item.kind === "priority_inverted" && item.group_id === groupID))
+          : prev.pending_actions
+        const removedCount = prev.pending_actions.length - remainingPending.length
+        const nextMatrix = prev.matrix.map((row) => {
+          if (row.group_id !== groupID) return row
+          return {
+            ...row,
+            priority_order_locked: nextLocked,
+            priority_inverted: nextLocked ? false : row.priority_inverted,
+            issues: nextLocked ? row.issues.filter((msg) => !msg.includes("优先级倒挂")) : row.issues,
+          }
+        })
+        return {
+          ...prev,
+          matrix: nextMatrix,
+          pending_actions: remainingPending,
+          summary: {
+            ...prev.summary,
+            pending_action_count: Math.max(0, prev.summary.pending_action_count - removedCount),
+            priority_invert_count: nextMatrix.filter((r) => r.priority_inverted).length,
+          },
+        }
+      })
+      try {
+        await apiFetch(`/ohlao/autopilot/contracts/${groupID}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            group_name: groupName,
+            platform,
+            priority_order_locked: nextLocked,
+          }),
+        })
+        toast.success(
+          nextLocked ? `已锁定「${groupName || `#${groupID}`}」当前优先级编排` : `已解锁「${groupName || `#${groupID}`}」优先级编排`,
+          {
+            duration: 5000,
+            action: {
+              label: "撤销",
+              onClick: () => {
+                void handleTogglePriorityLock(groupID, groupName, platform, !nextLocked)
+              },
+            },
+          },
+        )
+        await loadOverview(true)
+      } catch (e) {
+        if (snapshot) setOverview(snapshot)
+        toast.error((e as Error).message || "更新分组编排锁失败")
+      } finally {
+        setBusyLockGroupID(null)
+      }
+    },
+    [loadOverview, overview],
+  )
+
   const handleSendDigest = useCallback(async (kind: "morning" | "evening") => {
     setSendingDigest(kind)
     try {
@@ -357,7 +516,7 @@ export function AutopilotInboxPanel({
       {
         id: "autopilot-run-now",
         title: "立即执行一次智能调控巡检",
-        subtitle: "扫描全站分组毛利、暗涨偏移与单点上游风险",
+        subtitle: "扫描客户样本毛利、上游报价变动与单点风险",
         keywords: "run patrol 巡检 扫描 立即 止损",
         icon: Play,
         action: () => void handleRunNow(),
@@ -392,7 +551,7 @@ export function AutopilotInboxPanel({
       {
         id: "autopilot-toggle-params",
         title: policyExpanded ? "收起护栏详细参数" : "展开护栏详细参数",
-        subtitle: "调整净毛利红线、卖方折损、暗涨阈值与熔断开关",
+        subtitle: "调整低毛利提示线、卖方折损与调控开关",
         keywords: "params policy 护栏 参数 阈值 配置",
         icon: SlidersHorizontal,
         action: () => setPolicyExpanded((prev) => !prev),
@@ -581,7 +740,7 @@ export function AutopilotInboxPanel({
               {!policyExpanded ? (
                 <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
                   <Badge variant="outline" className="rounded-[var(--ui-radius)] text-xs font-normal">
-                    毛利红线 ≥{policyDraft.min_net_margin_pct}%
+                    低毛利提示线 {policyDraft.min_net_margin_pct}%
                   </Badge>
                   <Badge variant="outline" className="rounded-[var(--ui-radius)] text-xs font-normal">
                     厂商≥{policyDraft.min_unique_providers}家
@@ -638,6 +797,18 @@ export function AutopilotInboxPanel({
                 <Play className="size-3.5" />
                 {runningCycle ? "巡检中…" : "立即巡检"}
               </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs text-danger hover:text-danger"
+                disabled={clearingPending || (overview?.pending_actions?.length ?? 0) === 0}
+                title="清理当前全部待办建议；24 小时内不重复生成，不修改上游"
+                onClick={() => void handleClearPending()}
+              >
+                <Trash2 className="size-3.5" />
+                {clearingPending ? "清理中…" : "一键清理"}
+              </Button>
               {policyDirty ? (
                 <Button
                   type="button"
@@ -687,7 +858,7 @@ export function AutopilotInboxPanel({
           {policyExpanded ? (
             <CardContent className="grid gap-3 border-t border-border/60 px-4 py-3 sm:grid-cols-2 lg:grid-cols-5">
               <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">净毛利止损红线 (%)</span>
+                <span className="text-muted-foreground">低毛利提示线 (%)</span>
                 <Input
                   type="number"
                   step="0.5"
@@ -718,7 +889,7 @@ export function AutopilotInboxPanel({
                 />
               </label>
               <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">暗涨熔断最小样本 / 偏移%</span>
+                <span className="text-muted-foreground">毛利提示最少客户样本</span>
                 <div className="flex gap-1.5">
                   <Input
                     type="number"
@@ -726,15 +897,8 @@ export function AutopilotInboxPanel({
                     value={String(policyDraft.real_cost_min_samples)}
                     onChange={(e) => setPolicyDraft({ ...policyDraft, real_cost_min_samples: Number(e.target.value || 5) })}
                     className="h-8 text-xs tabular-nums"
-                    title="最小连续样本数"
-                  />
-                  <Input
-                    type="number"
-                    min={1}
-                    value={String(policyDraft.real_cost_max_drift_pct)}
-                    onChange={(e) => setPolicyDraft({ ...policyDraft, real_cost_max_drift_pct: Number(e.target.value || 15) })}
-                    className="h-8 text-xs tabular-nums"
-                    title="实测倍率偏移百分比"
+                    max={200}
+                    title="同一账号、分组和密钥的有效客户请求数，最多 200 笔；管理员与订阅不计入"
                   />
                 </div>
               </label>
@@ -763,7 +927,7 @@ export function AutopilotInboxPanel({
                     checked={policyDraft.real_cost_breaker_enabled}
                     onCheckedChange={(real_cost_breaker_enabled) => setPolicyDraft({ ...policyDraft, real_cost_breaker_enabled })}
                   />
-                  <span>实测暗涨熔断器</span>
+                  <span>客户样本亏损与低毛利提示</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <Switch
@@ -851,7 +1015,11 @@ export function AutopilotInboxPanel({
                 </SelectTrigger>
                 <SelectContent align="end">
                   <SelectItem value="all">全部类型</SelectItem>
-                  <SelectItem value="cost_surge">暗涨止损</SelectItem>
+                  <SelectItem value="loss">客户样本亏损</SelectItem>
+                  <SelectItem value="low_margin">客户样本低毛利</SelectItem>
+                  <SelectItem value="margin_observation">轻微负毛利观察</SelectItem>
+                  <SelectItem value="price_increase">上游涨价</SelectItem>
+                  <SelectItem value="legacy_cost">旧口径成本记录</SelectItem>
                   <SelectItem value="single_provider">单点风险</SelectItem>
                   <SelectItem value="priority">优先级倒挂</SelectItem>
                   <SelectItem value="cost_drag">贵杂号拖累</SelectItem>
@@ -868,6 +1036,18 @@ export function AutopilotInboxPanel({
                   { value: "p1", label: "仅 P1" },
                 ]}
               />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs text-danger hover:text-danger"
+                disabled={clearingPending || pendingActions.length === 0}
+                title="清理当前全部待办建议；24 小时内不重复生成，不修改上游"
+                onClick={() => void handleClearPending()}
+              >
+                <Trash2 className="size-3.5" />
+                {clearingPending ? "清理中…" : "一键清理"}
+              </Button>
             </div>
           ) : workspaceTab === "matrix" ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -904,7 +1084,7 @@ export function AutopilotInboxPanel({
                   title={pendingActions.length === 0 ? "当前无待处理变动建议" : "当前筛选条件下无待办"}
                   description={
                     pendingActions.length === 0
-                      ? "所有分组毛利与容灾状态正常，或已被智能调控引擎完成止损。"
+                      ? "当前没有待处理提示，采样不足的分组尚不作毛利结论。"
                       : "可重置筛选条件查看全部待办建议。"
                   }
                   action={
@@ -950,13 +1130,15 @@ export function AutopilotInboxPanel({
                             >
                               {act.severity}
                             </span>
-                            <span className="text-sm font-medium text-foreground">{act.title}</span>
+                            <span className="text-sm font-medium text-foreground">{act.kind === "real_cost_surge" ? `旧口径成本记录 · ${act.account_name || act.group_name}` : act.title}</span>
                             {isHighlighted ? (
                               <Badge variant="outline" className="rounded-[var(--ui-radius)] border-brand/45 bg-brand/12 px-2 py-0.5 text-xs text-brand">
                                 通知定位
                               </Badge>
                             ) : null}
-                            <span className="text-xs text-muted-foreground">{relativeTime(act.updated_at)}</span>
+                            <span className="text-xs text-muted-foreground" title={costHintSampleTime(act) ?? act.updated_at}>
+                              {costHintSampleTime(act) ? `最新样本 ${relativeTime(costHintSampleTime(act)!)}` : `记录更新 ${relativeTime(act.updated_at)}`}
+                            </span>
                             {hasDetail ? (
                               <button
                                 type="button"
@@ -971,7 +1153,9 @@ export function AutopilotInboxPanel({
                               </button>
                             ) : null}
                           </div>
-                          <p className="text-[0.8125rem] leading-5 text-muted-foreground">{act.summary}</p>
+                          <p className="text-[0.8125rem] leading-5 text-muted-foreground">
+                            {act.kind === "real_cost_surge" ? "该记录由旧版成本偏移规则生成，不能代表当前亏损或上游涨价。新巡检取得对应客户样本后会重新分类并结案。" : act.summary}
+                          </p>
                           {expanded ? (
                             <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[var(--ui-radius)] border border-border/60 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
                               {act.group_name ? (
@@ -998,7 +1182,7 @@ export function AutopilotInboxPanel({
                           ) : null}
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          {act.kind !== "upstream_removed" && (
+                          {isExecutableAutopilotAction(act) ? (
                             <Button
                               type="button"
                               size="sm"
@@ -1010,7 +1194,46 @@ export function AutopilotInboxPanel({
                               <Check className="size-3.5" />
                               一键采纳
                             </Button>
-                          )}
+                          ) : (() => {
+                            const dest = advisoryActionDestination(act)
+                            if (!dest) return null
+                            return (
+                              <Button
+                                asChild
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-8 gap-1.5 rounded-[var(--ui-radius)] px-3 text-xs"
+                              >
+                                <SafeNavLink to={dest.to}>
+                                  <ExternalLink className="size-3.5" />
+                                  {dest.label}
+                                </SafeNavLink>
+                              </Button>
+                            )
+                          })()}
+                          {act.kind === "priority_inverted" && act.group_id > 0 ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-8 gap-1 rounded-[var(--ui-radius)] px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                              disabled={busyLockGroupID === act.group_id}
+                              title="尊重当前手工优先级顺序，锁定后巡检不再提醒该组优先级倒挂"
+                              onClick={() => {
+                                const matrixRow = matrixRows.find((r) => r.group_id === act.group_id)
+                                void handleTogglePriorityLock(
+                                  act.group_id,
+                                  act.group_name || matrixRow?.group_name || "",
+                                  matrixRow?.platform || "",
+                                  true,
+                                )
+                              }}
+                            >
+                              <Lock className="size-3.5" />
+                              锁定编排
+                            </Button>
+                          ) : null}
                           <Button
                             type="button"
                             size="sm"
@@ -1093,6 +1316,19 @@ export function AutopilotInboxPanel({
                                     通知定位
                                   </Badge>
                                 ) : null}
+                                {row.priority_order_locked ? (
+                                  <button
+                                    type="button"
+                                    disabled={busyLockGroupID === row.group_id}
+                                    onClick={() => void handleTogglePriorityLock(row.group_id, row.group_name, row.platform, false)}
+                                    title="当前已锁定手工优先级顺序，点击解锁恢复倒挂检测"
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--ui-radius)] border border-border/80 bg-muted/50 px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-brand/45 hover:text-foreground"
+                                  >
+                                    <Lock className="size-3" />
+                                    编排已锁定
+                                    <Unlock className="size-3 opacity-70" />
+                                  </button>
+                                ) : null}
                               </div>
                               {(row.capability_tags?.length ?? 0) > 0 ? (
                                 <div className="mt-1 flex flex-wrap gap-1.5">
@@ -1151,6 +1387,21 @@ export function AutopilotInboxPanel({
                                     <div className="text-xs text-muted-foreground">
                                       候选备胎：{row.standby_candidates[0].channel_name}·{row.standby_candidates[0].upstream_group}（折后{" "}
                                       {row.standby_candidates[0].effective_ratio.toFixed(4)}×）
+                                    </div>
+                                  ) : null}
+                                  {row.priority_inverted && !row.priority_order_locked ? (
+                                    <div className="pt-0.5">
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        className="h-6 gap-1 rounded-[var(--ui-radius)] px-2 text-xs text-muted-foreground hover:text-foreground"
+                                        disabled={busyLockGroupID === row.group_id}
+                                        onClick={() => void handleTogglePriorityLock(row.group_id, row.group_name, row.platform, true)}
+                                      >
+                                        <Lock className="size-3" />
+                                        锁定当前顺序
+                                      </Button>
                                     </div>
                                   ) : null}
                                 </div>
@@ -1258,6 +1509,7 @@ export function AutopilotInboxPanel({
           </CardContent>
         )}
       </Card>
+      {confirmDialog}
     </div>
   )
 }

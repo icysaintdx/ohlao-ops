@@ -3,7 +3,9 @@ package sub2api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -30,7 +32,22 @@ func (c *Client) GetModelPlaza(ctx context.Context, ch *connector.Channel, sessi
 	if session != nil {
 		auth.AccessToken = session.AccessToken
 	}
-	body, err := c.getPlainJSON(ctx, site+"/api/v1/model-plaza", &auth)
+	endpoint := site + "/api/v1/model-plaza"
+	body, err := c.getPlainJSON(ctx, endpoint, &auth)
+	if err != nil {
+		var statusErr *connector.HTTPStatusErr
+		if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusUnauthorized || statusErr.StatusCode == http.StatusForbidden) {
+			if session != nil && strings.TrimSpace(session.AccessToken) != "" {
+				if retryBody, retryErr := c.getPlainJSON(ctx, endpoint, nil); retryErr == nil {
+					body, err = retryBody, nil
+				}
+			} else if session != nil && strings.TrimSpace(session.AccessToken) == "" && strings.TrimSpace(session.APIKey) != "" {
+				if retryBody, retryErr := c.getPlainJSON(ctx, endpoint, &connector.AuthSession{AccessToken: strings.TrimSpace(session.APIKey)}); retryErr == nil {
+					body, err = retryBody, nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sub2api model plaza: %w", err)
 	}
