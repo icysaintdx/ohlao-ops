@@ -312,7 +312,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		finalType = *in.Type
 	}
 	switch finalType {
-	case storage.ChannelTypeNewAPI, storage.ChannelTypeSub2API, storage.ChannelTypeWeixiang:
+	case storage.ChannelTypeNewAPI, storage.ChannelTypeSub2API, storage.ChannelTypeWeixiang, storage.ChannelTypeKunzai:
 	default:
 		return nil, fmt.Errorf("unknown channel type: %s", finalType)
 	}
@@ -676,6 +676,9 @@ func (s *Service) resolveTestCredential(in CreateInput, mode storage.CredentialM
 // 注意：这里只做语法层校验，不做"凭据是否真的有效"的网络验证——
 // 那个交给后续 TestLogin / 第一次同步去发现。
 func validateCredential(channelType storage.ChannelType, mode storage.CredentialMode, raw string) error {
+	if channelType == storage.ChannelTypeKunzai && mode != storage.CredentialModeToken {
+		return errors.New("昆仔 AI 仅支持 API Key")
+	}
 	if mode != storage.CredentialModeToken {
 		return nil
 	}
@@ -718,13 +721,13 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		if strings.TrimSpace(cred.AccessToken) != "" && strings.TrimSpace(cred.APIKey) != "" {
 			return errors.New("Sub2API 免登录模式 API Key 与 access_token 只能二选一")
 		}
-	case storage.ChannelTypeWeixiang:
+	case storage.ChannelTypeWeixiang, storage.ChannelTypeKunzai:
 		var cred WeixiangTokenCredential
 		if err := json.Unmarshal([]byte(raw), &cred); err != nil {
-			return fmt.Errorf("解析微象凭据 JSON 失败：%w", err)
+			return fmt.Errorf("解析API Key凭据 JSON 失败：%w", err)
 		}
 		if strings.TrimSpace(cred.APIKey) == "" {
-			return errors.New("微象免登录模式需要 API Key（yz_ 开头）")
+			return errors.New("免登录模式需要 API Key")
 		}
 	default:
 		return fmt.Errorf("unknown channel type: %s", channelType)
@@ -768,7 +771,7 @@ func (s *Service) DetectTokenKind(c *storage.Channel) string {
 		if strings.TrimSpace(cred.AccessToken) != "" {
 			return "access_token"
 		}
-	case storage.ChannelTypeWeixiang:
+	case storage.ChannelTypeWeixiang, storage.ChannelTypeKunzai:
 		var cred WeixiangTokenCredential
 		if json.Unmarshal([]byte(raw), &cred) != nil {
 			return ""
@@ -893,10 +896,10 @@ func (s *Service) buildSessionFromToken(c *storage.Channel) (*connector.AuthSess
 			APIKey:       strings.TrimSpace(cred.APIKey),
 			ExpiresAt:    time.Now().Add(tokenSessionTTL),
 		}, nil
-	case storage.ChannelTypeWeixiang:
+	case storage.ChannelTypeWeixiang, storage.ChannelTypeKunzai:
 		var cred WeixiangTokenCredential
 		if err := json.Unmarshal([]byte(raw), &cred); err != nil {
-			return nil, fmt.Errorf("parse weixiang token credential: %w", err)
+			return nil, fmt.Errorf("parse api key credential: %w", err)
 		}
 		return &connector.AuthSession{
 			APIKey:    strings.TrimSpace(cred.APIKey),

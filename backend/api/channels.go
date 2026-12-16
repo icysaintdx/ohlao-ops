@@ -1114,6 +1114,21 @@ func (o channelScopedObserver) Emit(ev progress.Event) {
 //	  data: {"stage":"login","message":"登录上游…","time":"..."}
 //
 // 前端用 fetch + ReadableStream 读取，按 "\n\n" 切片解析。
+func syncKunzaiDirectory(ctx context.Context, d *Deps, ch *storage.Channel) bool {
+	progress.Start(ctx, progress.StageSession, "校验昆仔 API Key 并同步模型目录…")
+	result, err := RunOHLaoModelPlazaSync(ctx, d, map[uint]bool{ch.ID: true})
+	if err != nil || result.OK != 1 || result.Saved == 0 {
+		message := "昆仔模型同步失败，请检查 API Key、模型读取权限和站点地址"
+		if err != nil {
+			message += "：" + err.Error()
+		}
+		progress.Fail(ctx, progress.StageError, message)
+		return false
+	}
+	progress.OK(ctx, progress.StageDone, fmt.Sprintf("昆仔已同步 %d 个模型；余额、价格和分组倍率未提供", result.Saved))
+	return true
+}
+
 func syncChannel(c *gin.Context, d *Deps) {
 	id, err := uintParam(c, "id")
 	if err != nil {
@@ -1135,6 +1150,10 @@ func syncChannel(c *gin.Context, d *Deps) {
 		total:       1,
 	})
 
+	if ch.Type == storage.ChannelTypeKunzai {
+		syncKunzaiDirectory(ctx, d, ch)
+		return
+	}
 	// 串行执行：先余额，再订阅告警，再倍率。任一步失败仍尝试下一个，但用 done 表示整体状态。
 	balErr := d.Monitor.RefreshBalance(ctx, ch)
 	var subErr error
@@ -1191,6 +1210,14 @@ func syncAllChannels(c *gin.Context, d *Deps) {
 		}
 		ctx := progress.WithObserver(baseCtx, scoped)
 
+		if ch.Type == storage.ChannelTypeKunzai {
+			if syncKunzaiDirectory(ctx, d, &ch) {
+				successCount.Add(1)
+			} else {
+				failedCount.Add(1)
+			}
+			return
+		}
 		if err := d.Monitor.RefreshBalance(ctx, &ch); err != nil {
 			failedCount.Add(1)
 			scoped.Emit(progress.Event{

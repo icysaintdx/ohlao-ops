@@ -324,6 +324,7 @@ function formulaLine(row: UpstreamModelRow): string {
 }
 
 function PriceCell({ row }: { row: UpstreamModelRow }) {
+  if (row.Platform === "kunzai") return <span className="text-muted-foreground">未提供价格</span>
   const direct = directPriceLines(row)
   const formula = formulaLine(row)
   if (!direct.length && !formula) {

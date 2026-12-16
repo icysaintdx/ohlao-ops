@@ -122,6 +122,9 @@ func (s *Service) CaptureDailyReconciliation(ctx context.Context, boundary time.
 }
 
 func (s *Service) captureDailyReconciliation(ctx context.Context, c *storage.Channel, previousDate string) error {
+	if c != nil && c.Type == storage.ChannelTypeKunzai {
+		return nil
+	}
 	channelType := connector.ChannelType(c.Type)
 	if channelType != connector.TypeSub2API && channelType != connector.TypeNewAPI {
 		return nil
@@ -331,6 +334,9 @@ func withBoundedChannelTimeout(ctx context.Context) (context.Context, context.Ca
 
 // RefreshBalance 单个渠道余额刷新，可被 API 手动触发。
 func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error {
+	if c != nil && c.Type == storage.ChannelTypeKunzai {
+		return nil
+	}
 	ctx, cancel := withBoundedChannelTimeout(ctx)
 	defer cancel()
 	release, err := s.lockChannel(ctx, c.ID)
@@ -626,6 +632,9 @@ func monitorCostDayRange(t time.Time) (time.Time, time.Time) {
 
 // RefreshRates 单个渠道倍率刷新，可被 API 手动触发。
 func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
+	if c != nil && c.Type == storage.ChannelTypeKunzai {
+		return nil
+	}
 	ctx, cancel := withBoundedChannelTimeout(ctx)
 	defer cancel()
 	release, err := s.lockChannel(ctx, c.ID)
@@ -872,6 +881,9 @@ func planRateSync(channelID uint, existing []storage.RateSnapshot, rateCollectio
 }
 
 func (s *Service) CheckSubscriptionUsageAlerts(ctx context.Context, c *storage.Channel) error {
+	if c != nil && c.Type == storage.ChannelTypeKunzai {
+		return nil
+	}
 	if c == nil || !c.MonitorEnabled || !c.SubscriptionEnabled || c.Type != storage.ChannelTypeSub2API {
 		return nil
 	}

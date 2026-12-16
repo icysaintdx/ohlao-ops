@@ -98,7 +98,7 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 	}
 	channels := make([]storage.Channel, 0, len(allChannels))
 	for _, ch := range allChannels {
-		if ch.Type == storage.ChannelTypeWeixiang {
+		if ch.Type == storage.ChannelTypeWeixiang || ch.Type == storage.ChannelTypeKunzai {
 			continue
 		}
 		channels = append(channels, ch)
