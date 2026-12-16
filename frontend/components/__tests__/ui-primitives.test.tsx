@@ -1,0 +1,181 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import { Button } from '@/components/ui/button'
+import { CopyButton } from '@/components/ui/copy-button'
+import { DataPagination } from '@/components/ui/data-pagination'
+import { KpiMetricCard } from '@/components/ui/kpi-metric-card'
+import { PageHeader } from '@/components/ui/page-header'
+import { RefreshActionButton } from '@/components/ui/refresh-button'
+import { SearchInput } from '@/components/ui/search-input'
+import { Segmented } from '@/components/ui/segmented'
+
+describe('Wave 1 shared UI primitives', () => {
+  it('renders RefreshActionButton with token radius, disabled guard, and aria-busy', () => {
+    const onClick = vi.fn()
+    const { rerender } = render(<RefreshActionButton refreshing={false} onClick={onClick} />)
+
+    const idleBtn = screen.getByRole('button', { name: '刷新' })
+    expect(idleBtn).toBeEnabled()
+    expect(idleBtn).toHaveAttribute('aria-busy', 'false')
+    expect(idleBtn.className).toContain('rounded-[var(--ui-radius)]')
+    fireEvent.click(idleBtn)
+    expect(onClick).toHaveBeenCalledTimes(1)
+
+    rerender(<RefreshActionButton refreshing={true} onClick={onClick} />)
+    const busyBtn = screen.getByRole('button', { name: '刷新中' })
+    expect(busyBtn).toBeDisabled()
+    expect(busyBtn).toHaveAttribute('aria-busy', 'true')
+  })
+
+  it('renders PageHeader with naked border-b row, filters, status, actions, and refresh button', () => {
+    const onRefresh = vi.fn()
+    const { container } = render(
+      <PageHeader
+        title="渠道经营分析"
+        description="实时与历史核算"
+        filters={<span>筛选区</span>}
+        status={<span>数据采集于 刚刚</span>}
+        actions={<button type="button">导出</button>}
+        onRefresh={onRefresh}
+        refreshing={false}
+      />,
+    )
+
+    const root = container.firstElementChild as HTMLElement
+    expect(root.className).toContain('border-b')
+    expect(screen.getByRole('heading', { level: 2, name: '渠道经营分析' })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('数据采集于 刚刚')
+    expect(screen.getByRole('button', { name: '导出' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders Segmented and triggers onValueChange', () => {
+    const onValueChange = vi.fn()
+    render(
+      <Segmented
+        ariaLabel="时间范围"
+        value="today"
+        onValueChange={onValueChange}
+        options={[
+          { value: 'today', label: '今日实时' },
+          { value: '7d', label: '近7天' },
+        ]}
+      />,
+    )
+
+    const todayBtn = screen.getByRole('button', { name: '今日实时' })
+    const weekBtn = screen.getByRole('button', { name: '近7天' })
+    expect(todayBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(weekBtn).toHaveAttribute('aria-pressed', 'false')
+
+    fireEvent.click(weekBtn)
+    expect(onValueChange).toHaveBeenCalledWith('7d')
+  })
+
+  it('renders SearchInput clear button and supports Escape key clear', () => {
+    const onChange = vi.fn()
+    render(<SearchInput value="openai" onChange={onChange} placeholder="搜索渠道名…" />)
+
+    const input = screen.getByRole('textbox', { name: '搜索渠道名…' })
+    expect(input.className).toContain('pl-8')
+    expect(input.className).toContain('h-8')
+
+    const clearBtn = screen.getByRole('button', { name: '清空搜索' })
+    fireEvent.click(clearBtn)
+    expect(onChange).toHaveBeenCalledWith('')
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(onChange).toHaveBeenCalledTimes(2)
+  })
+
+  it('supports ArrowRight/ArrowLeft keyboard navigation on Segmented', () => {
+    const onValueChange = vi.fn()
+    render(
+      <Segmented
+        ariaLabel="时间范围"
+        value="today"
+        onValueChange={onValueChange}
+        options={[
+          { value: 'today', label: '今日实时' },
+          { value: '7d', label: '近7天' },
+          { value: '30d', label: '近30天' },
+        ]}
+      />,
+    )
+
+    const group = screen.getByRole('group', { name: '时间范围' })
+    fireEvent.keyDown(group, { key: 'ArrowRight' })
+    expect(onValueChange).toHaveBeenCalledWith('7d')
+
+    fireEvent.keyDown(group, { key: 'ArrowLeft' })
+    expect(onValueChange).toHaveBeenCalledWith('30d')
+  })
+
+  it('switches CopyButton into copied check state after successful copy', async () => {
+    const onCopy = vi.fn().mockResolvedValue(true)
+    render(<CopyButton onCopy={onCopy} title="复制密钥" copiedTitle="已复制密钥" />)
+
+    const btn = screen.getByRole('button', { name: '复制密钥' })
+    expect(btn).toHaveAttribute('data-copied', 'false')
+    fireEvent.click(btn)
+
+    await screen.findByRole('button', { name: '已复制密钥' })
+    expect(onCopy).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: '已复制密钥' })).toHaveAttribute('data-copied', 'true')
+  })
+
+  it('adds cursor-pointer utility on Button variants', () => {
+    render(<Button type="button">操作</Button>)
+    expect(screen.getByRole('button', { name: '操作' }).className).toContain('cursor-pointer')
+  })
+
+  it('renders DataPagination and enforces page bounds', () => {
+    const onPageChange = vi.fn()
+    const onPageSizeChange = vi.fn()
+    render(
+      <DataPagination
+        page={2}
+        pageSize={10}
+        total={25}
+        onPageChange={onPageChange}
+        onPageSizeChange={onPageSizeChange}
+      />,
+    )
+
+    expect(screen.getByText('共 25 条 · 第 2 / 3 页')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '上一页' }))
+    expect(onPageChange).toHaveBeenCalledWith(1)
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    expect(onPageChange).toHaveBeenCalledWith(3)
+  })
+
+  it('renders KpiMetricCard with py-0 override, tabular-nums, and clamped progress bar', () => {
+    const { container } = render(
+      <KpiMetricCard
+        label="可用账号"
+        value="12 / 15"
+        hint="正常 12 · 异常 3"
+        progressPercent={80}
+      />,
+    )
+
+    const card = container.querySelector('[data-slot="card"]') as HTMLElement
+    expect(card.className).toContain('py-0')
+    expect(card.className).toContain('rounded-[var(--ui-panel-radius)]')
+    expect(screen.getByText('12 / 15').className).toContain('tabular-nums')
+  })
+
+  it('configures Toaster centered below header with auto-dismiss duration and omits hardcoded position in main.tsx', () => {
+    const sonnerSrc = fs.readFileSync(path.resolve(__dirname, '../ui/sonner.tsx'), 'utf8')
+    const mainSrc = fs.readFileSync(path.resolve(__dirname, '../../src/main.tsx'), 'utf8')
+
+    expect(sonnerSrc).toContain("position = 'top-center'")
+    expect(sonnerSrc).toContain('top: 68')
+    expect(sonnerSrc).toContain('duration = 2500')
+    expect(mainSrc).toContain('<Toaster richColors closeButton />')
+    expect(mainSrc).not.toContain('<Toaster richColors closeButton position="top-right"')
+  })
+})

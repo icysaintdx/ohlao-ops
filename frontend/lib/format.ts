@@ -1,0 +1,119 @@
+/**
+ * 各种小格式化工具：相对时间、金额、倍率箭头等。
+ */
+
+const ZH_CN_DATE_FORMATTER = new Intl.DateTimeFormat("zh-CN")
+const ZH_CN_SHORT_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" })
+const ZH_CN_DATE_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+})
+const EN_US_NUMBER_FORMATTERS = new Map<string, Intl.NumberFormat>()
+
+function getEnUsNumberFormatter(minimumFractionDigits: number, maximumFractionDigits: number): Intl.NumberFormat {
+  const key = `${minimumFractionDigits}:${maximumFractionDigits}`
+  let formatter = EN_US_NUMBER_FORMATTERS.get(key)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat("en-US", {
+      minimumFractionDigits,
+      maximumFractionDigits,
+    })
+    EN_US_NUMBER_FORMATTERS.set(key, formatter)
+  }
+  return formatter
+}
+
+const RELATIVE_THRESHOLDS: Array<{ limit: number; unit: string; divisor: number }> = [
+  { limit: 60, unit: "秒前", divisor: 1 },
+  { limit: 60 * 60, unit: "分钟前", divisor: 60 },
+  { limit: 24 * 60 * 60, unit: "小时前", divisor: 60 * 60 },
+  { limit: 30 * 24 * 60 * 60, unit: "天前", divisor: 24 * 60 * 60 },
+]
+
+/** 把 ISO 时间转成"X 分钟前"等相对描述。 */
+export function relativeTime(iso?: string | null, now: Date = new Date()): string {
+  if (!iso) return "—"
+  const t = new Date(iso).getTime()
+  if (!Number.isFinite(t)) return "—"
+  const diff = Math.max(0, Math.floor((now.getTime() - t) / 1000))
+  if (diff < 5) return "刚刚"
+  for (const r of RELATIVE_THRESHOLDS) {
+    if (diff < r.limit) {
+      return `${Math.floor(diff / r.divisor)} ${r.unit}`
+    }
+  }
+  return ZH_CN_DATE_FORMATTER.format(new Date(iso))
+}
+
+/** 把 ISO 时间转成简短的"HH:MM"。 */
+export function shortTime(iso?: string | null): string {
+  if (!iso) return "—"
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return "—"
+  return ZH_CN_SHORT_TIME_FORMATTER.format(d)
+}
+
+export function dateTime(iso?: string | null): string {
+  if (!iso) return "—"
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return "—"
+  return ZH_CN_DATE_TIME_FORMATTER.format(d)
+}
+
+/** 货币格式：保留账务值的有效小数，至少显示两位。 */
+export function money(value: number | null | undefined, opts?: { precise?: boolean }) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  return "$" + getEnUsNumberFormatter(opts?.precise ? 4 : 2, 9).format(value)
+}
+
+/** 人民币货币格式：¥X.XX（高精度用于单百万 Token 单价）。 */
+export function cnyMoney(value: number | null | undefined, opts?: { precise?: boolean; digits?: number }) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  const minDigits = opts?.digits ?? (opts?.precise ? 3 : 2)
+  const maxDigits = opts?.digits ?? (opts?.precise ? 4 : 2)
+  return "¥" + getEnUsNumberFormatter(minDigits, maxDigits).format(value)
+}
+
+/** 将相对于官方原价的比例格式化为中转站习惯的折数（如 0.138 -> 1.38 折）。 */
+export function officialDiscountLabel(ratio: number | null | undefined) {
+  if (ratio == null || !Number.isFinite(ratio) || ratio <= 0) return "—"
+  const zhe = ratio * 10
+  if (zhe < 10) {
+    return `${zhe >= 1 ? zhe.toFixed(2) : zhe.toFixed(2)} 折`
+  }
+  return `原价 ×${ratio.toFixed(2)}`
+}
+
+export function decimal(value: number | null | undefined, digits = 2) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  return getEnUsNumberFormatter(0, digits).format(value)
+}
+
+export function formatRatio(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  return getEnUsNumberFormatter(2, 6).format(value)
+}
+
+/** 计算变化方向 / 百分比文案，比如 "+25.0%"。 */
+export function ratioDelta(from: number | null | undefined, to: number) {
+  if (from == null || from === 0) {
+    return { direction: "up" as const, pct: "新增" }
+  }
+  const pct = ((to - from) / Math.abs(from)) * 100
+  const direction = pct >= 0 ? ("up" as const) : ("down" as const)
+  return { direction, pct: `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%` }
+}
+
+/** 把 ChannelType "newapi"/"sub2api" 转成显示名 / 角标颜色。 */
+export function channelTypeLabel(t: string) {
+  switch (t) {
+    case "newapi":
+      return "NewAPI"
+    case "sub2api":
+      return "Sub2API"
+    default:
+      return t
+  }
+}

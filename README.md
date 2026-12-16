@@ -1,0 +1,157 @@
+# OHLao Ops
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Author: ohlao](https://img.shields.io/badge/Author-ohlao-111827.svg)
+[![Release: v1.7.7](https://img.shields.io/badge/Release-v1.7.7-059669.svg)](https://github.com/margetrp-hub/ohlao-ops/releases/tag/v1.7.7)
+![QQ交流群: 260789529](https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-260789529-12B7F5.svg)
+
+API 中转运维、安全防护、动态调度与双轨核账工作台（MIT License）。支持 **纯上游独立运行** 与 **Sub2API / NewAPI 深度联动**，通过多架构 Docker 镜像常驻运行，使用浏览器管理。
+
+![OHLao Ops 液态玻璃 · 冰川工作台](docs/images/theme-liquid-glass.png)
+
+---
+
+## 核心能力
+
+| 模块 | 路径 | 核心能力 |
+| --- | --- | --- |
+| **工作台 & 智能调控** | `/`、`/autopilot` | 全局余额与今日盈亏 KPI、官方状态与智能调控快览、无人值守止损护栏、变动待办箱、分组利润容灾矩阵与一键回滚 |
+| **实时监控 & 号池** | `/runtime`、`/status`、`/pools` | 流量/延迟趋势、官方状态双轨对照、分组时段健康柱与吐字/首字心电图、轻量协议指纹摘要、错误指纹聚类与开源号池纳管 |
+| **动态调度** | `/scheduler` | Observe / Priority / Full 三档调度、去重可用额度、一键回滚与 AI 顾问 |
+| **安全防护** | `/security` | 每 2 分钟 8 维只读巡检（DDoS / 爆破 / 批量注册 / 资金异动）、Nginx 一键封禁 |
+| **渠道管理** | `/channels`、`/channels/key-hub`、`/channels/keys` | 统一渠道与倍率分组（渠道列表 / 全网密钥池 / 单渠道密钥 / 上游倍率核验 / 倍率守护 / 自动调价），全网密钥资产盘点、预备池审批与一键建号/分组绑定联动 |
+| **上游倍率核验** | `/channels/pricing` | **小卡片抽样核验**：按最新倍率每组近 50 次抽样，自动剥离生图按次计费并兼容 272K 长上下文与 Fast 波动 |
+| **倍率守护** | `/rates` | 上下游倍率对比、自动暂停倒挂来源、5 类未知归因与应急兜底开关 |
+| **自动调价保供** | `/rates/auto-pricing` | **缺号不断流**：可用低于阈值时按最低成本锚点跟随上游加价，主力恢复后自动回落 |
+| **经营与核账** | `/analysis`、`/ledger` | 消耗利润 vs 三口径净现金流、历史日结、套餐账与充值对账队列 |
+
+---
+
+## 界面预览（脱敏实机截图）
+
+### 1. 上游倍率核验小卡片（`/channels/pricing`）
+剔除改价前旧账单，按每个上游分组最新倍率抽取近 50 次请求精确配对核验，区分 Token 倍率与按次生图，兼顾 272K/Fast 阶梯计费容差：
+
+![上游倍率核验小卡片](docs/images/upstream-pricing-cards.png)
+
+### 2. 曜石黑金暗色主题 & 运行总览（`/runtime`）
+顶栏支持 **液态玻璃（默认） / Base / Geist / Astryx / Industrial / Editorial** 与四套配色切换：
+
+![曜石黑金 · 运行总览](docs/images/theme-black-gold.png)
+
+### 3. 核心业务视图一览
+| 安全防护中心 (`/security`) | 智能调度中心 (`/scheduler`) | 24 时段分组监控 (`/status`) |
+| :---: | :---: | :---: |
+| ![安全防护](docs/images/security-shield.png) | ![智能调度](docs/images/scheduler.png) | ![分组监控](docs/images/group-status.png) |
+
+| 经营与双轨核账 (`/analysis`) | 系统设置 (`/settings`) | — |
+| :---: | :---: | --- |
+| ![经营分析](docs/images/analysis.png) | ![系统设置](docs/images/settings.png) | 浏览器跨平台访问，后台持续监测 |
+
+---
+
+## 快速开始
+
+### Docker 服务端部署（默认端口 `8418`）
+
+| 场景 | 命令 | 适用说明 |
+| --- | --- | --- |
+| **SQLite 极速试用** | `docker compose -f docker-compose.sqlite.yml up -d` | 纯上游监控，零外部数据库依赖 |
+| **PostgreSQL 独立部署** | `docker compose up -d` | 自带 PostgreSQL 18，适合长期运行或跨机连 Sub2API |
+| **Sub2API 同机共享** | `docker compose -f deploy/docker-compose.sub2api-shared.yml up -d` | 内网零公网暴露直连同机 Sub2API（推荐） |
+
+> 首次部署先执行 `cp .env.example .env` 修改 `APP_SECRET`、`ADMIN_PASSWORD` 与 `OPS_DATABASE_PASSWORD`。
+> 预构建多架构镜像 `docker pull ghcr.io/margetrp-hub/ohlao-ops:v1.7.7`。如需 `/ops/` 子路径挂载，在 `.env` 添加 `OPS_BASE_PATH=/ops` 并参考 [反向代理模板](docs/reverse-proxy.md)。
+> 从 v1.7.5 起停止维护和分发桌面客户端。关闭浏览器不影响服务端监测；生产推荐 PostgreSQL。
+
+---
+
+## 本地校验
+
+```bash
+# 全量门禁：隐私审计 + Go 静态检查/测试 + 前端 Vitest/Typecheck/Build
+python scripts/release.py verify
+```
+
+---
+
+## 文档与版本记录
+
+- 详细文档：[快速开始](docs/quickstart.md) · [Sub2API 联动教程](docs/sub2api-integration.md) · [反向代理与子路径](docs/reverse-proxy.md) · [系统架构](docs/architecture.md) · [部署说明](deploy/README.md) · [模块约定](DESIGN.md) · [安全报告](SECURITY.md)
+
+<details>
+<summary>历史版本更新记录（v1.1.0 ~ v1.7.7）</summary>
+
+- **v1.7.7** 经营分析根据核算状态显示预估毛利，成本未核定时隐藏毛利率，已确认日结保留账本数据；优化窄屏收支金额排版，避免高精度数字重叠。外观设置将视觉语言与配色独立选择，明暗继续由顶栏按钮控制，整套预设仍会应用完整组合，恢复默认不再改变明暗；增强液态玻璃层次及外观选择、顶栏切换的轻量反馈，并尊重减少动态效果与透明度的系统偏好。
+- **v1.7.6**：按渠道和上游分组 ID 同步改名，修复零倍率和局部列表触发移除告警的问题，自动结案已恢复的在用分组告警。管理员用量包含订阅消耗，客户营业收入单独核算。修正待办、简报、当日倍率变化和有效订阅总数。
+
+- **v1.7.5**：集中修复智能调控和上游倍率核验：关闭或 Observe 模式继续生成建议，自动写入统一受执行闸门控制；修正充值折扣成本、账单配对和暗涨熔断证据；组内写入采用事务与 outbox，操作前记录意图，未知结果冻结同轮后续自动写入；加固 Key 清单完整性、手工暂停/换 Key/分组锁保护，并合入软删除分组查询修复。停止维护桌面客户端，移除启动器、窗口桥接、退出接口和桌面打包流水线，统一采用服务端常驻与浏览器访问。完整边界见 [Sub2API 接入说明](docs/sub2api-integration.md)。
+
+- **v1.7.4**：Sub2API v2.4.x 在线兑换兼容性与自解释错误引导升级：① **Personal API Key 只读拒绝自解释**：识别 Sub2API 返回 `403 Personal API key does not permit write operations` 与仅普通 API Key 模式，转为清晰中文指引并在兑换弹窗告警框内直接提供「去编辑渠道凭据」直达按钮（同时把报错区与底部操作按钮视觉隔开）；② **Sub2API v2.4.x 协议兼容与 401 自动续期重试**：兑换请求补充标准网页端头（`X-User-UI-Request`、`Accept-Language`、`Origin`/`Referer`）、兼容 `bonus` / `subsite_bonus` 赠金券返回与 `detail`/`reason` 错误字段，仅在真 `401` 会话过期时自动刷新令牌重试一次（不对 `403` 权限拒绝触发无效重登）；③ **脱敏失败日志**：`POST /api/channels/:id/redeem` 失败时写入脱敏结构化日志（绝不记录兑换码明文），便于线上排障。
+
+- **v1.7.0**：全站九大交互体验哲学全面升级（自解释、渐进式披露、空间连续性、键盘优先与指令化、乐观更新、撤销优于确认、边缘状态打磨、上下文感知、意图驱动）：① **键盘优先与指令化**：新增全站键盘导航层（`/` 一键聚焦当前页搜索框并显示自解释 `/` 徽章、`G`+`H/A/K/C/R/S/,` 弦键全站极速直达与底部浮动提示、`R` 刷新当前视图）；全局命令面板升级支持多词模糊分词搜索、最近使用记录、快捷键回显与 `page-context-actions` 上下文专属指令注册；② **上下文感知与意图驱动**：智能调控、全网密钥池与单渠道密钥按页面自动注入专属 `Ctrl/⌘+K` 操作，命令面板新增「处理 P0 紧急止损」「排查单点容灾」「寻找低价替补密钥」「清理失效密钥」「排查官方故障」「核对今日盈亏」等自然运维意图任务；工作台态势条 P0 / 失效 / 低价全面升级为可点击意图直达胶囊并透传 URL 预筛参数；③ **乐观更新与撤销优于确认**：全网密钥池预备池切换与智能调控采纳/回滚全部 0ms 乐观响应（失败精准还原）并在 Toast 内嵌即时「撤销 / 一键回滚」按钮；忽略待办升级为「5 秒撤销窗延迟提交」，取消破坏性二次确认弹窗打断；④ **自解释、渐进式披露、空间连续性与边缘状态打磨**：智能调控护栏条随开关/模式动态呈现白话行为边界与未保存提醒、待办项支持默认两行极简与按需展开目标详情、密钥池健康态胶囊补齐自解释语义提示；封装原生 `startViewTransition` 渐进增强工具（含减弱动效豁免与无障碍焦点路由）；新增全站断网/恢复感知条、错误态一键复制排查详情及多列表空结果态一键重置筛选。
+
+- **v1.6.3**：全站数据列表字号提档与固定比例列宽重构（消除宽屏中间大片留空与右侧操作列裁切）：① **基础表格组件提档**：升级 [table.tsx](frontend/components/ui/table.tsx) 表头为 `h-10 / 0.8125rem`、单元格默认 `py-2.5 / text-sm`（14px 随全局字号滑块弹性缩放），全面清除各核心列表中的 `10px/11px` 细小字号，统一「主文 14px + 辅助信息/胶囊 12px」清晰层次；② **全站 15 处核心数据列表升级 `table-fixed` + 科学 `<colgroup>` 比例约束**：重点重构全网密钥池 (`/channels/key-hub`)、单渠道密钥 (`/channels/keys`)、智能调控待办与分组体检矩阵 (`/autopilot`)、渠道毛利排行 (`/analysis/channels`)、自动调价 (`/rates/auto-pricing`)、套餐账 (`/ledger/subscriptions`)、充值汇总与明细 (`/ledger/recharges`)、运行总览分组表 (`/runtime`)、历史日结对账表 (`/ledger`)、动态调度/AI 建议与倍率守护详情表，杜绝长描述撑爆列表把右侧操作列挤出屏幕，同时彻底消灭左对齐弹性列与右对齐数值列之间的宽屏大段空白。
+
+- **v1.6.2**：长列表瘦身与一键明暗切换体验升级：① **智能调控 (`/autopilot`) 三页签聚焦 + 分页**：将「变动待办箱」「分组体检矩阵」「执行审计与回滚」收口为同一工作区卡片内的三态 Segmented 页签，告别生产多待办/多分组下的数屏超长纵向堆叠；待办箱新增按类型筛选（暗涨止损 / 单点风险 / 优先级倒挂 / 贵杂号拖累）、关键词搜索与默认 8 条/页标准分页，矩阵与审计均配标准分页及通知深链自动跳页定位；② **全网密钥池 (`/channels/key-hub`) 标准分页**：接入 `DataPagination`（默认 15 把/页，支持 15/30/50 切换），全网数十上百把密钥同样一屏稳健浏览；③ **顶栏一键深浅色切换小图标**：在顶栏右上角新增太阳/月亮快捷图标，一键零闪屏切换明暗模式，无需每次展开完整外观设置面板。
+
+- **v1.6.1**：系统设置与主导航入口去重收口：① 侧边栏回归简洁 4 大核心分组（`核心`、`监控与调度`、`渠道与倍率`、`经营与财务`），消除与顶栏齿轮「系统设置」及代理池的重复入口，恢复首屏一屏完整展示；② 将「代理池管理」正式内嵌纳入系统设置左侧 Rail「网络与数据」分组（`/proxy-pools` 透明重定向至 `/settings?tab=proxy-pools`），并移除多余外链框；③ 系统设置收口为全页唯一一套 `sticky` 吸底保存/应用操作条（预留右下角防遮挡净空），消除页头与底部双套按钮重复及顶栏 Tooltip 遮挡。
+
+- **v1.6.0**：无人值守止损「智能调控」× 全网密钥资产池 × 官方状态双轨对照与分组心电图 × 全站 UI 架构与体验细节重塑：① **独立「智能调控 (`/autopilot`)」与全网密钥资产池 (`/channels/key-hub`)**：新增跨渠道上游 Key 统一盘点、Fail-Safe 删/增/改价 Diff、折后净毛利止损与 Sub2API `accounts.rate_multiplier` 回写、实测暗涨熔断器、分组利润与多上游厂商容灾体检矩阵、预备池审批与 T1 自动补位、10 分钟爆炸半径熔断护栏、全站 `/v1/models` 同步、一键采纳与一键回滚审计，并对历史 `?view=inbox`/`?view=hub` 链接保持透明兼容重定向；② **智能分级决策推送**：新增 P0/P1/P2 三级告警路由、夜间免打扰窗口（Quiet Hours）、相关度降噪、可点击深链直达卡片及晨/晚定时值班简报；③ **官方状态双轨对照与分组实时心电图**：新增 OpenAI / Anthropic / Google 官方状态页安全外联同步与「官方状态异常防误杀保护」，`/status` 分组卡片支持「健康柱 / 吐字心电 / 首字心电」三态切换及分组级轻量协议指纹摘要；④ **全站 UI 主次重心与极致微细节升级**：首页接入「官方状态 × 智能调控 × 密钥池」决策条；系统设置升级为桌面端左侧三组导航 Rail + 页头/底部防遮挡操作栏 + `Ctrl/⌘+S` 快捷保存与「保存 → 应用生效」主色接力；`/rates/auto-pricing` 翻转主表置顶、`/ledger/subscriptions` 三表收拢为 Segmented 聚焦切换、`/proxy-pools` 补齐 3 格态势汇总；落地全站数字框防滚轮误改、OS 自适应快捷键提示、面包屑回跳、侧栏待办角标与折叠记忆、通知深链自动滚动定位高亮、密钥池多维排序与切页平滑过渡。
+
+- **v1.5.4**：全站 9 项全局统一化收口（刷新穿透、路由同源、交互原语与主题令牌闭环）：① **全局刷新穿透与真实反馈**：[refresh-context.tsx](frontend/lib/refresh-context.tsx) 新增 `ManualRefreshTickContext` 区分后台轮询与主动刷新，[queries.ts](frontend/lib/queries.ts) 令顶栏点击全局刷新穿透 `staleTimeMs` 冷却，[monitor-header.tsx](frontend/components/monitor/monitor-header.tsx) 顶栏刷新接入 `useManualRefresh` 消除假 800ms 动画；② **`?force=1` 缓存穿透全对齐与刷新反馈拉齐**：后端 [ohlao_runtime.go](backend/api/ohlao_runtime.go) `serveOHLaoGroupStatuses` 补齐 `isRuntimeForceRefresh(c)` 穿透，前端为 `useOHLaoSecurityOverview`、`useOHLaoGroupStatuses`、`useOHLaoBillingSummary` 接入 `useForceRefetch`，全站局部手动刷新补齐 `successMessage` 与真实 `fetching` 状态并淘汰 `usePanelAutoRefresh` 假 1200ms 动画；③ **路由单一事实源与共享原语**：[ops-navigation.ts](frontend/lib/ops-navigation.ts) 导出 `workspaceRouteCommands` 驱动 `Ctrl+K` 命令面板并修复顶栏 `document.title` 子页标题；全站复制按钮统一收口至 `<CopyButton />`，新增 [use-auto-refresh-interval.ts](frontend/lib/use-auto-refresh-interval.ts) 与 [state-feedback.tsx](frontend/components/ui/state-feedback.tsx)（`PageLoading` / `EmptyState` / `ErrorAlert`），收口全站存储至 `safeStorage*`；④ **主题圆角与图表语义色彻底闭环**：在 [globals.css](frontend/app/globals.css) 映射 `--radius-2xl/3xl` 并清零全站 20 处硬编码大圆角及 `runtime-charts.tsx` 9 处硬编码色盘。
+
+- **v1.5.3**：修复全站手动刷新反馈与全局 Toast 定位：① **真实异步刷新与 `/runtime` 缓存穿透**：升级 [queries.ts](frontend/lib/queries.ts) `useApi` 的 `refetch()` 返回真正等待请求完成的 `Promise<void>`，并为 `useOHLaoRuntimeSnapshot` 与 `useOHLaoRuntimeHotState` 接入 `?force=1` 强制刷新穿透后端 `ohlaoRuntimeCache` 缓存；同步补齐 [runtime-page.tsx](frontend/app/runtime-page.tsx)、[scheduler-page.tsx](frontend/app/scheduler-page.tsx) 与 [settings-page.tsx](frontend/app/settings-page.tsx) 的异步 `await` 等待、按钮「刷新中」防连点与成功/失败反馈；② **顶部居中自动消失 Toast**：将 [sonner.tsx](frontend/components/ui/sonner.tsx) 统一定位到顶部正中（`position="top-center"`、`offset.top=68`、`duration=2500`、`visibleToasts=3`），彻底避免覆盖右上角操作按钮导致鼠标悬停卡住不消失。
+
+- **v1.5.2**：全站 UI 质感、物理微交互与桌面/移动端体验升级：① **轻量双弹簧物理滑块**：抽取 `@ai-design-system` 双弹簧物理跟踪引擎（[ui-motion.ts](frontend/lib/ui-motion.ts)），全面赋能 `Segmented` 与 `TabsList`（含键盘 `ArrowLeft/ArrowRight/Home/End` 同步跟随及窄屏折行自适应）；② **共享原语与交互细节**：新增 `<CopyButton />`（点击切换绿色勾选反馈并接入密钥行内复制）、升级 `SearchInput`（聚焦高亮 + 一键清空 `×` + `Esc` 清空）、补齐按钮 `cursor-pointer` / `touch-action: manipulation` / `text-wrap: balance`、支持键盘滚动表格与吸顶表头、新增 KPI 状态顶部微光；③ **壳层、命令面板与业务精修**：滚动下滑自动增强顶栏景深并浮现「回到顶部」胶囊、新增 `?` 快捷键速查弹窗、`Ctrl+K` 命令面板补齐 `/channels/keys` 与渠道直达及 `<mark>` 高亮、密钥管理批量操作栏吸顶并支持 `Esc` 取消勾选、登录页渐变光晕与错误告警强化；④ **两轮内部浏览器实机排查收口**：修复顶栏实例选择器重叠裁切、外观面板透明穿底、安全中心渲染期报错及双 `×` 重复、代理池空态文字裁切、硬朗主题开关/徽章锐角化、快捷切换主题 `AbortError` 及移动端卡片头对齐。
+
+- **v1.5.1**：消除侧边栏与顶栏版本号胶囊重复展示：将版本号展示与「点击检测更新」操作收敛至侧边栏品牌区单点（顶栏仅在检测到新版本更新时渲染「新版本 vX.Y.Z」提示胶囊）。
+
+- **v1.5.0**：全站 UI 一致性、公共原语、实例隔离与前后端模块化全面重构：① **全站一致性与视觉收敛**：调整 `Sonner` Toast 顶栏安全避让（`offset.top=72`），将经营分析（`/analysis`）与倍率守护（`/rates`）散落底部的状态重试条统一收口至 `<PageHeader />` 右侧 `status` 与 `onRefresh`；将 `Dialog`/`AlertDialog`/`Popover`/`Select`/图表 Tooltip 圆角统一至主题令牌（`--ui-panel-radius` / `--ui-radius`），消除全站数十处硬编码浅色底块并补齐暗黑语义色，修复 `KpiMetricCard` 与统计卡片 `py-0` 留白叠加问题；② **前端公共原语与纯工具沉淀**：抽离 `PageHeader`、`Segmented`、`SearchInput`、`DataPagination`、`RefreshActionButton`、`KpiMetricCard` 6 大无状态原语，沉淀 `clipboard`、`form-parsers`、`date`、`useManualRefresh`、`useQuery`/`useManualQuery` 公共底座，局部刷新与局部自动刷新彻底解除对全局 `refresh()` 的冗余联动；③ **主副站与 Sub2API 双重实例隔离**：在 `OpsWorkspaceProvider` 单点校验非法实例 ID 回退，为所有主站专属域（`/rates`、`/rates/auto-pricing`、`/channels/keys`、`/channels/pricing`、`/status`、`/pools`、`/scheduler`、`/security`）补齐 `<InstanceDataNotice />` 与 `<Sub2APIRequiredNotice />` 双闸门及全套 `enabled` 查询门控，副站模式零误请求；④ **前后端契约加固与模块化拆解**：后端统一 `auto-pricing/run`、`group-status` 与 `refresh-balance/refresh-rates/test` 的错误与解包契约，补全 `SUB2API_SCHEDULER_WRITE_DISABLED` 全写接口 `403` 只读锁并拆分 `ohlao_routes.go` / `ohlao_sub2_runtime.go` / `ohlao_shared_types.go` / `ohlao_cache_invalidation.go`；前端按 `features/*` 域内模块拆分大页面，消除跨域耦合。
+
+- **v1.4.2**：新增「密钥管理」批量勾选与全站背景统一：① 移除 `.ops-shell` 上的 5 组径向渐变，将其与 `.ops-workspace-scroll` 统一收敛为实心 `var(--background)`，保留独立合成滚动层与零 `Paint` 爆炸性能的同时彻底消除顶栏下方双色接缝与页面底色不一致；② `/channels/keys` 列表新增左侧全选/多选 Checkbox 列及条件浮现「批量操作条」，支持批量追加/移出/替换我方 Sub2API 分组（含跨平台隔离与 409 冲突重试）、批量发送到 Sub2API、批量启用/停用上游密钥及批量 3 选 1 安全联动删除。
+
+- **v1.4.1**：优化「渠道管理 → 密钥管理」（`/channels/keys`）界面与 Sub2API 已绑分组加载：① 修复 `loadChannelKeyAccountRows` SQL 4 列拼串与 `splitGroupRates` `SplitN(..., 3)` 冲突导致我方 Sub2API 已绑分组丢失的问题；② 重塑工作台为极简清爽的 7 列标准列表（脱离挤压页头、去嵌套卡片与冗余胶囊、合并状态圆点、独立右对齐上游倍率列、修正「无限额度」显示）。
+
+- **v1.4.0**：新增「渠道管理 → 密钥管理」独立宽屏工作台（`/channels/keys`）：① 支持单渠道全部上游密钥一览与实时上游分组倍率/描述展示，点击「同步上游倍率」即时刷新；② 基于明文/掩码精确匹配引擎自动关联我方 Sub2API 账号及已绑分组，提供 Popover 多选快速勾选/取消我方分组（经 Admin API 即时生效并支持混合渠道 409 二次确认）；③ 支持「新建上游密钥并一键发送到 Sub2API」（兼容 NewAPI 建 Key 后自动补查 ID + Reveal + `sk-` 归一化、按渠道历史同平台自动继承 `base_url`/并发/优先级，同步失败时保留上游密钥支持行内补录重试）；④ 支持删除已绑定密钥时 3 选 1 安全联动（默认「停用我方账号并移出分组 + 删除上游密钥」，可选联动删除我方账号或仅删上游密钥）。
+
+- **v1.3.10**：上游掩码 Key 明文解析缓存与掩码指纹匹配：① 针对上游 `/api/v1/keys` 列表返回的掩码/空白密钥，新增按需调 `/api/v1/keys/{id}` 自动解析并结合双态 TTL 缓存（6h 正缓存 / 30m 负缓存）与 Probe-First 短路防风暴机制；② 为只提供单向哈希 `key_masked` + `key_prefix` 的新版 Sub2API 站点补齐前缀+后缀唯一指纹（及同名消歧）匹配，彻底消除倍率守护 `unmapped_key` 与缺失 `base_url` 下的 `no_channel_match` 盲区。
+
+- **v1.3.9**：浏览器资源占用与滚动帧率专项优化：① 修复 `.ops-workspace-scroll` 透明背景导致退化为整屏非合成重绘滚动层的根因（改用不透明底色 `--background` 并显式开启 `will-change: scroll-position`，消除滚动时每帧全屏 `Paint` 与数十倍 `RasterTask` 爆炸）；② 收敛 `liquid-glass` / `black-gold` 大半径盒阴影并将告警/预警顶部微光条与状态圆点微光收敛为静态高亮（清零后台无限空转动画）；③ 为首页与只读聚合接口（`balance-trend`、`cost-trend`、`rate-changes`、`announcements`、`notifications/logs`、`security/overview` 等）补齐按变更频率分级的 `staleTimeMs` 短缓存，并移除 `/runtime` 定时器对全局 `refresh()` 的冗余调用。
+
+- **v1.3.8**：前端全链路流畅度重构与 GPU 合成管线减负：① 节流 `ThemeTokens` 滚动监听写入避免滚动帧每帧触发 DOM attribute 突变与重计算；② 优化 `liquid-glass` 壳层与滚动区合成性能（移除常驻侧栏/顶栏与图表 Tooltip/粘性表头的 `backdrop-filter`，恢复卡片不透明表面启用浏览器遮挡剔除，移除全局 `optimizeLegibility` 慢路径，添加 `.ops-workspace-scroll` `contain: layout paint` 与 `.ops-cv-card` `content-visibility: auto`，收束正常态呼吸动画为静态顶光棱线）；③ 拆分 `RefreshTickContext` 与 `RefreshTriggerContext` 消除 30 秒定时刷新对纯触发组件的重渲染，取消侧栏间隔 200ms 连续 reflow 并提升 `TooltipProvider` 至应用根部；④ 优化 `/status` 分组状态监控页（消除冗余 `/api/ohlao/runtime?window=1h` 全量请求、以带缓存纯数字格式化替代 1,248 次/帧 `toLocaleTimeString`、拆出独立 `GroupTimelineBars` 隔离 24 根健康柱 Hover 状态、`memo` 化卡片并缓存全站 `Intl` 格式化器与 `useOHLaoSchedulerAccounts` 10s 短缓存）。
+
+- **v1.3.7**：修复折叠侧边栏（`collapsible="icon"`）导航按钮图标未居中及文字占位偏左问题（隐藏折叠态文本标签、零 padding/gap 并与顶部 `OPS` 标志 34px 居中对齐），同时移除主内容区 `1600px` 最大宽度限制使宽屏布局与顶栏全宽对齐。
+
+- **v1.3.6**：移除 iOS / iPadOS 手机端 PWA 适配（清理 `site.webmanifest`、`apple-icon.png`、`icon-192.png`、`icon-512.png` 及对应 HTML meta/link）与 Windows `.cmd` 便携启动脚本打包，简化桌面端发行产物与文档结构。
+
+- **v1.3.5**：全仓库深度安全/性能/稳定性复查加固与安全中心可信 IP 白名单：① **安全防护中心可信 IP / CIDR 白名单**：`SecurityPolicy` 新增 `trusted_ips` 配置（同步支持 `OPS_SECURITY_TRUSTED_IPS` 环境变量与本机环回地址默认放行），安全扫描自动豁免白名单单 IP 与网段；「可疑来源 IP 榜」支持一键「加入白名单 / 移出白名单」，策略弹窗支持批量维护；② **全仓前端崩溃清零、草稿保护与底座加固**：修复 NewAPI 空值时间戳 `RangeError`、保护调度与自动调价 4 个配置面板编辑态草稿不被后台刷新覆盖、修复 `localStorage` 非数组与导出按钮判空，补齐 `AbortController` 取消与折叠号池总账按需挂载；修复并发 `401` token 快照防误杀新登录、跨标签登出缓存同步、`useOHLaoRateMonitor` 轮询停摆、`UiAppearancePicker` 按需懒加载剔除首屏预加载，以及 `globals.css` `@layer` 级联保护折叠侧栏与黑金阴影；③ **后端核心引擎、查询批处理与桌面端锁**：修复 `fail(nil)` panic 风险、全量清零调度/日结/倍率监控/渠道别名/AI 顾问剩余 `null` 切片、为订阅账本与异步倍率任务加装 TTL 与容量淘汰、使用批量窗口查询消除充值台账与验证码列表 N+1；修复热重载停机未停新 `Scheduler`、调度跨库半成功丢失基线、`notify` 连接池复用与 URL 校验、`storage` 原子 Upsert 与 `cmd/desktop` OS 级单实例文件锁。
+
+- **v1.3.4**：全局字体清晰度重构、异常页空值修复、倍率卡片重设计与全链路 5 项复查加固：① **异常与热态页零崩溃加固**：修复 `cloneOHLaoRuntimeSnapshot` 与 `cloneHotStateSnapshot` 对长度 0 非 nil 切片复制退化为 `nil`（JSON `null`）导致的 `Cannot read properties of null (reading 'length')` 崩溃，并在前端数组消费点补齐空值防御；② **导航排版与 Windows 中文字体优化**：移除破坏 Windows 微软雅黑中等字重的 `font-synthesis-weight: none`，仅对暗色模式应用细化抗锯齿，提升左侧一/二级导航字号、对比度与间距，并统一侧栏折叠态图标激活高亮边框与正方居中对齐；③ **倍率监控等高重设计与克制状态灯**：采用 4 列等高三段式卡片布局，去除正常卡满屏荧光绿顶光，仅保留启用倒挂与未匹配卡的克制语义高亮；④ **字体包体瘦身与弹性缩放**：通过 `fonts.css` 仅打包核心拉丁可变字体（11 份 `.woff2` 精简为 2 份）并将全仓 495 处硬编码 `px` 字号转为随 `13px~19px` 滑块缩放的 `rem`；⑤ **5 项深层隐患收敛**：精确收口 `loadOHLaoTraffic` 双区间时间索引、`singleflight` 取消隔离与状态缓存清理逻辑。
+
+- **v1.3.3**：全栈深度性能优化与工程可靠性加固：① **Sub2API 只读查询与运行时并发加速**：将 `loadOHLaoTraffic` 19 个标量子查询重构为 2 条条件聚合查询、`loadOHLaoAccountPool` 合并为单次扫描、`ohlaoRuntime` 子加载器改为上限 4 有界并发并引入 3 秒短 TTL 缓存与按参数隔离的 `singleflight`（支持 `force=1`/`refresh=1` 绕过），同步为集团运行态、经营流水、资金概览与真实倍率预加载补齐并发查询与防击穿保护，连接池升级为 `MaxOpenConns=10 / MaxIdleConns=4`；② **HTTP 传输压缩、协商缓存与生命周期加固**：新增智能 Gzip 中间件（`sync.Pool` + `BestSpeed`、`>=1KB` 阈值、SSE/流式/`HEAD`/`204`/`304`/已编码响应严格豁免），为 SPA `index.html` 增加按子路径前缀缓存与弱 `ETag`/`304` 协商缓存，统一池化外呼 HTTP 客户端（`MaxIdleConns=64`、`MaxIdleConnsPerHost=12`）与响应读取上限，优化渠道列表批量 Session 查询消除 N+1，并收紧异步任务边界（`launchAsync`）与外部通知超时控制；③ **前端运行时与包体瘦身**：接入 Auth Token 内存镜像与跨标签同步、修复 `useApi` 陈旧闭包冗余渲染、`RefreshProvider` 后台标签页休眠与切回补偿、独立拆分 `vendor-design-system` chunk、将渠道/调度等重型二级弹窗及非默认策略面板改造为 `React.lazy` 按需加载并扩展 `React.memo` 与无障碍细节校验。
+
+- **v1.3.2**：将顶栏外观设置全面重构为可视化小卡片 + 左右滑动字号选择器，并同步沉淀为设计库 `@ai-design-system/* v1.6.1`（`AI-Design-System` Vue + React 双端标准组件 `UiAppearancePicker`）：点击即现明暗迷你窗口卡、精选主题玻璃/黑金/深海特色微缩卡、双色色票卡、6 套差异化视觉语言材质微缩卡、舒适/紧凑密度图卡、字体风格排版标本卡，以及支持 `13px~19px` 连续步进拖动 / `A-`/`A+` / 快捷刻度与实时预览的左右字号滑动条（向下兼容历史 `sm/md/lg/xl` 与紧凑模式偏好）。
+
+- **v1.3.1**：新增 4 档全站字体大小预设（较小 `14px` / 标准 `16px` / 偏大 `17px` / 大号 `18px`）并将外观设置重构为 7 项悬停展开二级子菜单；彻底解除紧凑模式（`compact`）对 `16px` 标准字号的 CSS 优先级强制压制（保留老紧凑用户初次温和兼容），为二级子菜单补齐 Radix `Portal` 脱离裁剪与碰撞边界保护、消除双 `ml-auto` 挤偏排版，在 `index.html` 首屏防闪烁脚本同步恢复字体与字号避免刷新跳字，并将左侧导航菜单字号与高度转为 `rem` 随全局字号同步缩放。
+
+- **v1.3.0**：全站宽屏留白治理与高密度布局重构：为工作区容器设置 `1600px` 合理宽屏内容上限避免超宽屏摊大饼；重构实时监控页（`/runtime`），将顶部 4 卡与 `平均 QPS`/`平均 TPS`/`窗口 Token`/`账号切换` 合并为一体化 8 格紧凑 KPI 栏，在调用构成与请求/缓存分布图例内嵌彩色占比微进度条，将延迟分位对比改造成高密度横向 P50/P90 分位条（附尾差与 P90/P50 抖动比），将运行资源收紧为单行 4 格紧凑排布，并将「分组运行态」默认升级为 4 列高密度卡片矩阵（附「卡片/表格」切换与表格流量热度条、右对齐定宽数值列）；同步收紧全站其余业务页（模型真实倍率、自动调价、账号池、渠道收益、充值台账、订阅台账、安全中心、调度与代理池）的 KPI 卡片空白与表格列间空白走廊。
+
+- **v1.2.9**：全栈前端性能专项优化：将三色呼吸灯改造为纯 GPU 合成层动画（移除卡片本体 60fps `box-shadow` 重绘并加 `contain: layout paint`）；移除内容卡片大半径 `backdrop-filter` 仅保留浮层轻量模糊；抽出独立倒计时组件彻底终结 5 个核心页面每秒全量重渲与手动模式空转；关闭全站 Recharts 默认重播动画并缓存图表与高频业务卡片；剥离 `clsx` 依赖使 443KB `vendor-charts` 彻底退出首屏预加载及非图表页；升级 `useApi` 会话级 SWR 快照缓存（支持无变更跳过渲染与切页秒开）并精简渠道分组预览区百余个隐藏 Tooltip 节点。
+
+- **v1.2.8**：采用独立明快高光语义色重调「红 / 黄 / 绿」三色顶部呼吸灯为柔和向下漫射光带，修复浅色黑金主题下呼吸灯发棕发暗及硬边横线观感；为全站 `DialogContent` / `AlertDialogContent` 增加单列防横向溢出守卫并优化「充值」弹窗排版，彻底消除右侧裁切；修复渠道卡片底部按钮与分割线紧贴问题；运行总览支持 NewAPI 动态标题及 `NewAPI 运维监控数据` / `NewAPI 渠道运行状态` 实时看板。
+
+- **v1.2.7**：移除渠道卡片「分组倍率列表」下拉浮层内多余搜索框，打开即干净展示全部分组倍率；补齐「红 / 黄 / 绿」三色顶部渐变呼吸灯与状态圆点微光，覆盖渠道监控卡、上游倍率核验小卡、倍率守护分组卡及安全防线卡（暂停监控与无样本保持素净无灯）。
+
+- **v1.2.6**：将「安全防护 → 新手体检与 Sub2API 白话百科」扩充至 5 大分类 33 条常见排障词典（全面覆盖 `403` / `405` / `400` / `429` / `499` / `502` / `503` / `504` / Cloudflare `520-524` / `529` / 阶梯计费等）并支持分类胶囊与多词搜索；渠道卡片「分组展开」改为下拉搜索浮层并底边对齐；上游倍率核验页新增完整底部分页栏（默认每页 6 张）；倍率守护小卡片重构为 5 列超紧凑双行卡片消除冗余留白；全站异常/预警卡片新增顶部渐变呼吸灯提示。
+- **v1.2.5**：重构运行总览右栏守护任务心跳为 2×3 紧凑对称矩阵并对齐左右双栏底边，消除折叠留白；柔和化 Recharts 柱状图与趋势图悬停游标，统一首页公告卡 `ops-surface` 表面质感；清理废弃路由文件、重复旧版打码状态组件及 500+ 行前后端零引用死代码，收敛号池页面克制文案。
+- **v1.2.4**：上游倍率核验精确按时间戳一对一配对，自动分离按次生图/视频计费、过滤微额进位并放宽 272K 长上下文与 Fast 极速容差；去掉弹窗「改价后」徽章并修复弹窗右侧裁切与按钮重叠；补齐 macOS 原生 `OHLao Ops.app` + `.command` 便携脚本及 iOS 主屏幕 PWA 适配，精炼仓库文档。
+- **v1.2.3**：上游倍率核验改为「按各分组最新倍率抽样近 50 次请求」与 6 列精简明细表；删除正文顶部重复分段栏，仅保留左侧「渠道管理」二级菜单。
+- **v1.2.2**：渠道相关页统一收口至「渠道管理」；移除倍率卡片公告；隔离 `force=1` 同步预算并禁止缓存降级超时快照。
+- **v1.2.1**：`/channels/pricing` 重构为小卡片核验视图；全站文案与仓库文档收敛；Windows 桌面端发布独立 `.exe` 与 `.cmd`。
+- **v1.2.0**：新增 `/rates/auto-pricing` 自动调价保供引擎，缺号时跟随上游加价并支持主力恢复回落。
+- **v1.1.8 ~ v1.1.9**：Win32 无边框原生桌面壳、单实例置顶与 Per-Monitor DPI V2、安全告警精简、`1 刀 = ¥1` 核账与开箱一键登录。
+
+</details>
+
+- 交流 QQ 群：**260789529** · [GitHub Issues](https://github.com/margetrp-hub/ohlao-ops/issues) · 作者：**ohlao** · 协议：[MIT](LICENSE)

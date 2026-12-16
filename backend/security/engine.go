@@ -1,0 +1,1961 @@
+package security
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"hash/fnv"
+	"log/slog"
+	"os"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/bejix/upstream-ops/backend/auth"
+	"github.com/bejix/upstream-ops/backend/notify"
+	"github.com/bejix/upstream-ops/backend/storage"
+	"gorm.io/gorm"
+)
+
+type Sub2DBOpener func(ctx context.Context) (*sql.DB, error)
+
+// Engine 只读巡检 Sub2API 与 OHLao Ops 运行态，识别风险并驱动多渠道安全告警。
+type Engine struct {
+	opsDB        *gorm.DB
+	openSub2DB   Sub2DBOpener
+	channels     *storage.Channels
+	store        *storage.SecurityStore
+	dispatcher   *notify.Dispatcher
+	loginLimiter *auth.LoginRateLimiter
+	authEnabled  func() bool
+	schedMode    func() string
+	log          *slog.Logger
+}
+
+func NewEngine(
+	opsDB *gorm.DB,
+	openSub2DB Sub2DBOpener,
+	channels *storage.Channels,
+	store *storage.SecurityStore,
+	dispatcher *notify.Dispatcher,
+	loginLimiter *auth.LoginRateLimiter,
+	authEnabled func() bool,
+	schedMode func() string,
+	log *slog.Logger,
+) *Engine {
+	return &Engine{
+		opsDB:        opsDB,
+		openSub2DB:   openSub2DB,
+		channels:     channels,
+		store:        store,
+		dispatcher:   dispatcher,
+		loginLimiter: loginLimiter,
+		authEnabled:  authEnabled,
+		schedMode:    schedMode,
+		log:          log,
+	}
+}
+
+func ParseWindow(raw string) (string, string, time.Duration) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "15m":
+		return "15m", "近 15 分钟", 15 * time.Minute
+	case "6h":
+		return "6h", "近 6 小时", 6 * time.Hour
+	case "24h":
+		return "24h", "近 24 小时", 24 * time.Hour
+	default:
+		return "1h", "近 1 小时", time.Hour
+	}
+}
+
+func (e *Engine) Scan(ctx context.Context, windowRaw string) (*OverviewResponse, error) {
+	now := time.Now()
+	windowKey, windowLabel, dur := ParseWindow(windowRaw)
+	since := now.Add(-dur)
+	policy := LoadPolicy(e.store)
+
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+
+	resp := &OverviewResponse{
+		GeneratedAt: now,
+		Window:      windowKey,
+		WindowLabel: windowLabel,
+		Policy:      policy,
+		ServerHealth: ServerHealthSnapshot{
+			Healthy:       true,
+			DBOK:          true,
+			RedisOK:       true,
+			OPSMemAllocMB: float64(memStats.Alloc) / (1024 * 1024),
+			OPSGoroutines: runtime.NumGoroutine(),
+		},
+		DefenseCards:      []DefenseCard{},
+		Alerts:            []ThreatAlert{},
+		SuspiciousIPs:     []SuspiciousIPItem{},
+		FundAnomalies:     []FundAnomalyItem{},
+		PaymentAnomalies:  []PaymentAnomalyItem{},
+		BulkRegistrations: []BulkRegisterCluster{},
+		KeyAbuses:         []KeyAbuseItem{},
+		AdminAudits:       []AdminAuditItem{},
+		PostureChecks:     []PostureCheck{},
+		Glossary:          BuildGlossary(),
+	}
+
+	trustedIPs := NewTrustedIPMatcher(policy.TrustedIPs, os.Getenv("OPS_SECURITY_TRUSTED_IPS"))
+	isTrustedIP := func(ip string) bool {
+		return trustedIPs.Match(ip)
+	}
+
+	ipAgg := map[string]*SuspiciousIPItem{}
+	getIP := func(ip string) *SuspiciousIPItem {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || isTrustedIP(ip) {
+			return nil
+		}
+		item, ok := ipAgg[ip]
+		if !ok {
+			item = &SuspiciousIPItem{
+				ClientIP:         ip,
+				RiskLevel:        SeverityWarning,
+				Reasons:          []string{},
+				NginxDenySnippet: fmt.Sprintf("deny %s;", ip),
+			}
+			ipAgg[ip] = item
+		}
+		return item
+	}
+	addIPReason := func(item *SuspiciousIPItem, reason string) {
+		if item == nil || reason == "" {
+			return
+		}
+		for _, r := range item.Reasons {
+			if r == reason {
+				return
+			}
+		}
+		item.Reasons = append(item.Reasons, reason)
+	}
+
+	alerts := make([]ThreatAlert, 0, 16)
+	appendAlert := func(a ThreatAlert) {
+		a.CategoryLabel = CategoryLabel(a.Category)
+		if a.FirstSeenAt.IsZero() {
+			a.FirstSeenAt = now
+		}
+		if a.LastSeenAt.IsZero() {
+			a.LastSeenAt = now
+		}
+		if a.OccurrenceCount <= 0 {
+			a.OccurrenceCount = 1
+		}
+		alerts = append(alerts, a)
+	}
+
+	// 1. 检查 OHLao Ops 本身后台登录限流爆破与上游渠道资金风险
+	e.collectOPSLOCALRisks(policy, now, isTrustedIP, getIP, addIPReason, appendAlert, &resp.FundAnomalies)
+
+	// 2. 只读采集 Sub2API PostgreSQL 安全数据（任何缺表优雅降级）
+	if e.openSub2DB != nil {
+		subDB, err := e.openSub2DB(ctx)
+		if err != nil {
+			resp.Capabilities.Sub2APIConnected = false
+			resp.Capabilities.Sub2APIError = err.Error()
+		} else if subDB != nil {
+			resp.Capabilities.Sub2APIConnected = true
+			e.collectSub2Risks(ctx, subDB, since, now, policy, resp, isTrustedIP, getIP, addIPReason, appendAlert)
+		}
+	}
+
+	// 3. 整理可疑 IP 列表（按总危险分排序）
+	for _, item := range ipAgg {
+		item.TotalHits = item.RejectHits + item.Auth401Hits + item.UsageRequests + int64(item.OPSLoginFailures)*10
+		switch {
+		case item.OPSBlocked || item.Auth401Hits >= policy.BruteForce401Threshold*2 || item.RejectHits >= policy.IPBurstRequestsThreshold || item.InvalidKeyHits >= policy.InvalidKeyRejectThreshold*2:
+			item.RiskLevel = SeverityCritical
+		case item.Auth401Hits >= policy.BruteForce401Threshold || item.InvalidKeyHits >= policy.InvalidKeyRejectThreshold || item.UsageRequests >= policy.IPBurstRequestsThreshold:
+			item.RiskLevel = SeverityHigh
+		default:
+			item.RiskLevel = SeverityWarning
+		}
+		item.PlainHint = buildIPPlainHint(item)
+		resp.SuspiciousIPs = append(resp.SuspiciousIPs, *item)
+	}
+	sort.Slice(resp.SuspiciousIPs, func(i, j int) bool {
+		ri, rj := severityRank(resp.SuspiciousIPs[i].RiskLevel), severityRank(resp.SuspiciousIPs[j].RiskLevel)
+		if ri != rj {
+			return ri > rj
+		}
+		return resp.SuspiciousIPs[i].TotalHits > resp.SuspiciousIPs[j].TotalHits
+	})
+	if len(resp.SuspiciousIPs) > 25 {
+		resp.SuspiciousIPs = resp.SuspiciousIPs[:25]
+	}
+
+	// 4. 如果之前持久化的安全事件已经被确认（Ack），同步当前扫描告警的 Ack 状态和历史次数
+	e.hydratePersistedAlerts(alerts, now)
+
+	sort.Slice(alerts, func(i, j int) bool {
+		if alerts[i].Acknowledged != alerts[j].Acknowledged {
+			return !alerts[i].Acknowledged
+		}
+		ri, rj := severityRank(alerts[i].Severity), severityRank(alerts[j].Severity)
+		if ri != rj {
+			return ri > rj
+		}
+		return alerts[i].MetricValue > alerts[j].MetricValue
+	})
+	resp.Alerts = alerts
+
+	for _, a := range alerts {
+		if a.Acknowledged {
+			continue
+		}
+		resp.ActiveAlertCount++
+		switch a.Severity {
+		case SeverityCritical:
+			resp.CriticalCount++
+		case SeverityHigh:
+			resp.HighCount++
+		case SeverityWarning:
+			resp.WarningCount++
+		}
+	}
+
+	resp.Score = computeSecurityScore(resp.CriticalCount, resp.HighCount, resp.WarningCount, resp.Capabilities.Sub2APIConnected)
+	switch {
+	case resp.CriticalCount > 0:
+		resp.OverallStatus = SeverityCritical
+	case resp.HighCount > 0 || resp.WarningCount > 0:
+		resp.OverallStatus = "attention"
+	default:
+		resp.OverallStatus = "healthy"
+	}
+
+	resp.DefenseCards = buildDefenseCards(resp, alerts)
+	resp.PostureChecks = e.buildPostureChecks(resp)
+	return resp, nil
+}
+
+// EvaluateAndNotify 执行安全扫描、持久化事件记录，并在配置开启且未在冷却期时发送多渠道报警通知。
+func (e *Engine) EvaluateAndNotify(ctx context.Context, windowRaw string, forceNotify bool) (*OverviewResponse, error) {
+	overview, err := e.Scan(ctx, windowRaw)
+	if err != nil || overview == nil {
+		return overview, err
+	}
+	if !overview.Policy.Enabled && !forceNotify {
+		return overview, nil
+	}
+
+	now := time.Now()
+	if e.store != nil {
+		for i := range overview.Alerts {
+			a := &overview.Alerts[i]
+			saved, saveErr := e.store.UpsertEvent(storage.SecurityEvent{
+				Fingerprint:  a.Fingerprint,
+				Category:     a.Category,
+				Severity:     a.Severity,
+				Title:        a.Title,
+				Summary:      a.Summary,
+				PlainExplain: a.PlainExplain,
+				ActionGuide:  a.ActionGuide,
+				Target:       a.Target,
+				MetricValue:  a.MetricValue,
+				Threshold:    a.Threshold,
+				LastSeenAt:   now,
+			})
+			if saveErr != nil {
+				if e.log != nil {
+					e.log.Warn("upsert security event", "fingerprint", a.Fingerprint, "err", saveErr)
+				}
+			} else if saved != nil {
+				a.ID = saved.ID
+				a.OccurrenceCount = saved.OccurrenceCount
+				a.Acknowledged = saved.Acknowledged
+				a.NotifiedAt = saved.NotifiedAt
+				a.FirstSeenAt = saved.FirstSeenAt
+			}
+		}
+		_ = e.store.PruneOldEvents(overview.Policy.RetainDays)
+	}
+
+	if e.dispatcher == nil || (!overview.Policy.AutoNotify && !forceNotify) {
+		return overview, nil
+	}
+
+	cooldownDur := time.Duration(overview.Policy.CooldownMinutes) * time.Minute
+	for i := range overview.Alerts {
+		a := &overview.Alerts[i]
+		if a.Acknowledged && !forceNotify {
+			continue
+		}
+		if !forceNotify && !severityMeetsMin(a.Severity, overview.Policy.NotifyMinSeverity) {
+			continue
+		}
+		if !forceNotify && a.NotifiedAt != nil && now.Sub(*a.NotifiedAt) < cooldownDur {
+			continue
+		}
+		eventType := EventForCategory(a.Category)
+		msg := notify.Message{
+			Event:       eventType,
+			CooldownKey: stableCooldownKey(a.Fingerprint),
+			ModelName:   "安全防护中心",
+			Subject:     fmt.Sprintf("[%s] %s", strings.ToUpper(a.Severity), a.Title),
+			Body: fmt.Sprintf(
+				"【安全告警 · %s】\n威胁级别：%s\n问题概述：%s\n白话说明：%s\n新手处理建议：%s\n时间窗口：%s",
+				a.CategoryLabel, strings.ToUpper(a.Severity), a.Summary, a.PlainExplain, a.ActionGuide, overview.WindowLabel,
+			),
+		}
+		if err := e.dispatcher.Dispatch(ctx, msg); err != nil {
+			if e.log != nil {
+				e.log.Warn("dispatch security alert failed", "err", err, "fingerprint", a.Fingerprint)
+			}
+			continue
+		}
+		sentAt := time.Now()
+		a.NotifiedAt = &sentAt
+		if e.store != nil && a.ID > 0 {
+			_ = e.store.MarkNotified(a.ID, sentAt)
+		}
+	}
+
+	return overview, nil
+}
+
+func (e *Engine) collectOPSLOCALRisks(
+	policy SecurityPolicy,
+	now time.Time,
+	isTrustedIP func(string) bool,
+	getIP func(string) *SuspiciousIPItem,
+	addIPReason func(*SuspiciousIPItem, string),
+	appendAlert func(ThreatAlert),
+	fundList *[]FundAnomalyItem,
+) {
+	if e.loginLimiter != nil {
+		for _, stat := range e.loginLimiter.Snapshot() {
+			if stat.FailureCount < policy.OPSBlockedLoginThreshold && !stat.Blocked {
+				continue
+			}
+			if isTrustedIP != nil && isTrustedIP(stat.ClientIP) {
+				continue
+			}
+			ipItem := getIP(stat.ClientIP)
+			if ipItem != nil {
+				ipItem.OPSLoginFailures = stat.FailureCount
+				ipItem.OPSBlocked = stat.Blocked
+				if stat.LastFailedAt.After(ipItem.LastSeenAt) {
+					ipItem.LastSeenAt = stat.LastFailedAt
+				}
+				addIPReason(ipItem, "爆破 OHLao Ops 管理登录")
+			}
+			sev := SeverityHigh
+			if stat.Blocked {
+				sev = SeverityCritical
+			}
+			appendAlert(ThreatAlert{
+				Fingerprint: "ops_login_brute:" + stat.ClientIP,
+				Category:    CategoryBruteForce,
+				Severity:    sev,
+				Title:       fmt.Sprintf("有人正在暴力试探管理后台密码（来源 %s）", stat.ClientIP),
+				Summary:     fmt.Sprintf("IP %s 在 10 分钟内连续登录失败 %d 次（已触发防爆破拦截：%v）。", stat.ClientIP, stat.FailureCount, stat.Blocked),
+				PlainExplain: "通俗讲就是有人或脚本在不断猜你的运维后台登录密码。只要触发拦截，后台就会直接返回 429 拒绝它的登录请求。",
+				ActionGuide: fmt.Sprintf("1. 确认密码复杂度足够高（16 位以上随机字符）；2. 建议在 Nginx/Cloudflare 对该 IP 执行封禁：deny %s;。", stat.ClientIP),
+				Target:      stat.ClientIP,
+				MetricValue: float64(stat.FailureCount),
+				Threshold:   float64(policy.OPSBlockedLoginThreshold),
+				LastSeenAt:  stat.LastFailedAt,
+			})
+		}
+	}
+
+	if e.channels != nil {
+		list, err := e.channels.List()
+		if err == nil {
+			exhausted := 0
+			failed := 0
+			var exhaustedNames, failedNames []string
+			for _, ch := range list {
+				if !ch.MonitorEnabled {
+					continue
+				}
+				if ch.LastBalance != nil && *ch.LastBalance <= 0 {
+					exhausted++
+					exhaustedNames = append(exhaustedNames, ch.Name)
+					*fundList = append(*fundList, FundAnomalyItem{
+						Source:       "upstream_channel",
+						Kind:         "balance_exhausted",
+						Subject:      ch.Name,
+						AmountUSD:    *ch.LastBalance,
+						Detail:       fmt.Sprintf("上游渠道 %s 当前余额为 $%.2f（已耗尽或透支）", ch.Name, *ch.LastBalance),
+						PlainExplain: "渠道里没钱了，Sub2API 继续把用户请求路由到这个渠道会立刻报错失败。",
+						Severity:     SeverityCritical,
+						OccurredAt:   now,
+					})
+				}
+				if strings.TrimSpace(ch.LastError) != "" {
+					failed++
+					failedNames = append(failedNames, ch.Name)
+				}
+			}
+			if exhausted > 0 {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "ops_channels_exhausted",
+					Category:     CategoryFundAnomaly,
+					Severity:     SeverityCritical,
+					Title:        fmt.Sprintf("%d 个上游渠道可用余额已归零或欠费", exhausted),
+					Summary:      fmt.Sprintf("受影响渠道：%s。", strings.Join(limitStrings(exhaustedNames, 4), "、")),
+					PlainExplain: "这些上游供货商的钱包余额见底了，如果不及时充值或者在调度里降权，用户提问会频繁出现上游扣费失败报错。",
+					ActionGuide:  "前往「渠道管理」点击「打开充值」使用站内支付或外部充值/买卡密入口补充额度，或在 Sub2API 中暂时暂停该渠道对应分组账号。",
+					Target:       strings.Join(limitStrings(exhaustedNames, 3), ", "),
+					MetricValue:  float64(exhausted),
+					Threshold:    1,
+					LastSeenAt:   now,
+				})
+			}
+			if failed >= 2 {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "ops_channels_sync_failed",
+					Category:     CategoryServerAnomaly,
+					Severity:     SeverityWarning,
+					Title:        fmt.Sprintf("%d 个上游渠道采集连接失败", failed),
+					Summary:      fmt.Sprintf("异常渠道：%s。", strings.Join(limitStrings(failedNames, 4), "、")),
+					PlainExplain: "OPS 去查询这些上游站点的余额和倍率时网络超时或被对方拦截（常见于代理失效、Cookie 过期或上游宕机）。",
+					ActionGuide:  "打开「渠道管理」查看具体报错，检查出口代理是否可用，或改用 API Key 免登录直连方式。",
+					Target:       strings.Join(limitStrings(failedNames, 3), ", "),
+					MetricValue:  float64(failed),
+					Threshold:    2,
+					LastSeenAt:   now,
+				})
+			}
+		}
+	}
+}
+
+func (e *Engine) collectSub2Risks(
+	ctx context.Context,
+	db *sql.DB,
+	since, now time.Time,
+	policy SecurityPolicy,
+	resp *OverviewResponse,
+	isTrustedIP func(string) bool,
+	getIP func(string) *SuspiciousIPItem,
+	addIPReason func(*SuspiciousIPItem, string),
+	appendAlert func(ThreatAlert),
+) {
+	checkTables := []string{
+		"ops_system_metrics",
+		"ops_ingress_reject_aggregates",
+		"audit_logs",
+		"users",
+		"redeem_codes",
+		"payment_orders",
+		"payment_audit_logs",
+		"usage_logs",
+	}
+	has := resolveSub2Tables(ctx, db, checkTables)
+	for _, tbl := range checkTables {
+		if has[tbl] {
+			resp.Capabilities.AvailableTables = append(resp.Capabilities.AvailableTables, tbl)
+		} else {
+			resp.Capabilities.MissingTables = append(resp.Capabilities.MissingTables, tbl)
+		}
+	}
+
+	// A. 服务器资源与基础设施异常 (ops_system_metrics)
+	if has["ops_system_metrics"] {
+		var sampledAt sql.NullTime
+		var cpu, mem, qps sql.NullFloat64
+		var dbOK, redisOK sql.NullBool
+		var dbWait, qDepth, goroutines sql.NullInt64
+		var u429, u529 sql.NullInt64
+
+		err := queryRowTimeout(ctx, db, `
+			SELECT created_at, cpu_usage_percent, memory_usage_percent, db_ok, redis_ok,
+			       db_conn_waiting, concurrency_queue_depth, goroutine_count, qps,
+			       upstream_429_count, upstream_529_count
+			FROM ops_system_metrics
+			ORDER BY created_at DESC
+			LIMIT 1`,
+			&sampledAt, &cpu, &mem, &dbOK, &redisOK, &dbWait, &qDepth, &goroutines, &qps, &u429, &u529,
+		)
+		if err == nil && sampledAt.Valid {
+			t := sampledAt.Time
+			resp.ServerHealth.SampledAt = &t
+			resp.ServerHealth.CPUUsagePercent = cpu.Float64
+			resp.ServerHealth.MemoryUsagePercent = mem.Float64
+			resp.ServerHealth.DBOK = !dbOK.Valid || dbOK.Bool
+			resp.ServerHealth.RedisOK = !redisOK.Valid || redisOK.Bool
+			resp.ServerHealth.DBConnWaiting = int(dbWait.Int64)
+			resp.ServerHealth.ConcurrencyQueueDepth = int(qDepth.Int64)
+			resp.ServerHealth.GoroutineCount = int(goroutines.Int64)
+			resp.ServerHealth.QPS = qps.Float64
+			resp.ServerHealth.Upstream429Count = u429.Int64
+			resp.ServerHealth.Upstream529Count = u529.Int64
+			resp.ServerHealth.Healthy = resp.ServerHealth.DBOK && resp.ServerHealth.RedisOK &&
+				cpu.Float64 < policy.CPUPercentThreshold && mem.Float64 < policy.MemoryPercentThreshold
+
+			if !resp.ServerHealth.DBOK || !resp.ServerHealth.RedisOK {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_infra_down",
+					Category:     CategoryServerAnomaly,
+					Severity:     SeverityCritical,
+					Title:        "Sub2API 数据库或 Redis 健康异常",
+					Summary:      fmt.Sprintf("db_ok=%v, redis_ok=%v", resp.ServerHealth.DBOK, resp.ServerHealth.RedisOK),
+					PlainExplain: "数据库或 Redis 缓存掉线/卡顿，这会直接导致全站登录失效、无法扣费、所有 API 请求返回 500。",
+					ActionGuide:  "立即 SSH 到主站服务器执行 docker ps 与 docker logs 检查 PostgreSQL 和 Redis 容器状态及磁盘空间。",
+					Target:       "Sub2API Core",
+					MetricValue:  1,
+					Threshold:    1,
+					LastSeenAt:   t,
+				})
+			}
+			if cpu.Float64 >= policy.CPUPercentThreshold {
+				sev := SeverityHigh
+				if cpu.Float64 >= 95 {
+					sev = SeverityCritical
+				}
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_cpu_high",
+					Category:     CategoryServerAnomaly,
+					Severity:     sev,
+					Title:        fmt.Sprintf("服务器 CPU 持续飙高 (%.1f%%)", cpu.Float64),
+					Summary:      fmt.Sprintf("当前 CPU 使用率 %.1f%%，超过警戒阈值 %.1f%%。", cpu.Float64, policy.CPUPercentThreshold),
+					PlainExplain: "CPU 跑满通常要么是遭到高频 CC 洪水攻击，要么是并发流式转发太多、数据库慢查询拖垮了机器。",
+					ActionGuide:  "查看本页「可疑攻击 IP 榜」确认是否被刷流量，必要时开启 Cloudflare 质询 / 五秒盾。",
+					Target:       "CPU",
+					MetricValue:  cpu.Float64,
+					Threshold:    policy.CPUPercentThreshold,
+					LastSeenAt:   t,
+				})
+			}
+			if mem.Float64 >= policy.MemoryPercentThreshold {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_mem_high",
+					Category:     CategoryServerAnomaly,
+					Severity:     SeverityHigh,
+					Title:        fmt.Sprintf("服务器内存占用过高 (%.1f%%)", mem.Float64),
+					Summary:      fmt.Sprintf("当前内存 %.1f%%（阈值 %.1f%%），存在 OOM 强杀风险。", mem.Float64, policy.MemoryPercentThreshold),
+					PlainExplain: "内存快耗尽时 Linux 系统会直接杀掉最耗内存的容器（通常是数据库或 Sub2API），导致整站闪断重启。",
+					ActionGuide:  "检查是否有超长上下文流式堆积或日志未限制大小，必要时适当扩容内存或重启释放内存泄漏。",
+					Target:       "Memory",
+					MetricValue:  mem.Float64,
+					Threshold:    policy.MemoryPercentThreshold,
+					LastSeenAt:   t,
+				})
+			}
+			if int(qDepth.Int64) >= policy.QueueDepthThreshold || int(dbWait.Int64) >= policy.DBWaitingThreshold {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_queue_congestion",
+					Category:     CategoryServerAnomaly,
+					Severity:     SeverityWarning,
+					Title:        fmt.Sprintf("请求并发排队/数据库连接阻塞 (队列 %d, DB等待 %d)", qDepth.Int64, dbWait.Int64),
+					Summary:      "主站处理池出现积压，用户端会感到首字极慢甚至 504 超时。",
+					PlainExplain: "大白话就是同时进来太多请求，账号并发坑位或数据库连接不够用了，请求只能在门口排队等待。",
+					ActionGuide:  "检查是否遭遇单一 IP 疯狂刷接口，或查看上游账号池是不是大量被 429 冷却导致坑位变少。",
+					Target:       "Concurrency Queue",
+					MetricValue:  float64(qDepth.Int64),
+					Threshold:    float64(policy.QueueDepthThreshold),
+					LastSeenAt:   t,
+				})
+			}
+			if qps.Float64 >= policy.QPSAnomalyThreshold {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_qps_spike",
+					Category:     CategoryDDoSFlood,
+					Severity:     SeverityHigh,
+					Title:        fmt.Sprintf("检测到高并发流量冲击 (当前 QPS %.1f)", qps.Float64),
+					Summary:      fmt.Sprintf("瞬时每秒请求 %.1f 次（阈值 %.1f），伴随上游 429:%d / 529:%d。", qps.Float64, policy.QPSAnomalyThreshold, u429.Int64, u529.Int64),
+					PlainExplain: "每秒请求量突然高于平时正常水位，可能是有人在用脚本高并发压测你的站、或者大客户突发跑批。",
+					ActionGuide:  "去下方「可疑攻击 IP 榜」和「Key 盗刷复用」确认是否为异常脚本，可针对高频 IP 限流或临时停用异常 Key。",
+					Target:       "Gateway QPS",
+					MetricValue:  qps.Float64,
+					Threshold:    policy.QPSAnomalyThreshold,
+					LastSeenAt:   t,
+				})
+			}
+		}
+	}
+
+	// B. 入口拒绝聚合：DDoS 洪水 / 无效 Key 字典爆破 / 删除资源撞库 (ops_ingress_reject_aggregates)
+	if has["ops_ingress_reject_aggregates"] {
+		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rows, err := db.QueryContext(qCtx, `
+			SELECT COALESCE(host(client_ip)::text, ''),
+			       COALESCE(reject_reason, ''),
+			       COALESCE(route_family, ''),
+			       SUM(request_count)::bigint AS cnt,
+			       MAX(last_seen) AS latest
+			FROM ops_ingress_reject_aggregates
+			WHERE bucket_start >= $1 AND client_ip IS NOT NULL
+			GROUP BY 1, 2, 3
+			ORDER BY cnt DESC
+			LIMIT 80`, since)
+		if err == nil {
+			type ipRejectStat struct {
+				total      int64
+				invalidKey int64
+				deletedGrp int64
+				lastSeen   time.Time
+			}
+			perIP := map[string]*ipRejectStat{}
+			var deletedProbeTotal int64
+			for rows.Next() {
+				var ip, reason, family string
+				var cnt int64
+				var latest sql.NullTime
+				if err := rows.Scan(&ip, &reason, &family, &cnt, &latest); err != nil {
+					continue
+				}
+				st := perIP[ip]
+				if st == nil {
+					st = &ipRejectStat{}
+					perIP[ip] = st
+				}
+				st.total += cnt
+				if latest.Valid && latest.Time.After(st.lastSeen) {
+					st.lastSeen = latest.Time
+				}
+				switch reason {
+				case "invalid_api_key", "api_key_disabled", "api_key_required":
+					st.invalidKey += cnt
+				case "group_deleted", "model_not_allowed":
+					st.deletedGrp += cnt
+					deletedProbeTotal += cnt
+				}
+			}
+			rowsErr := rows.Err()
+			rows.Close()
+			cancel()
+			if rowsErr != nil {
+				if e.log != nil {
+					e.log.Warn("query ops_ingress_reject_aggregates rows", "err", rowsErr)
+				}
+			} else {
+				for ip, st := range perIP {
+					if st.total < 20 && st.invalidKey < 15 {
+						continue
+					}
+					if isTrustedIP != nil && isTrustedIP(ip) {
+						continue
+					}
+					item := getIP(ip)
+					if item != nil {
+						item.RejectHits += st.total
+						item.InvalidKeyHits += st.invalidKey
+						if st.lastSeen.After(item.LastSeenAt) {
+							item.LastSeenAt = st.lastSeen
+						}
+						if st.invalidKey >= policy.InvalidKeyRejectThreshold {
+							addIPReason(item, "高频无效 Key / 停用 Key 字典爆破")
+						}
+						if st.total >= policy.IPBurstRequestsThreshold {
+							addIPReason(item, "入口 CC 洪水攻击 (高频拒绝)")
+						}
+						if st.deletedGrp > 30 {
+							addIPReason(item, "废弃分组 / 不允许模型反复撞库")
+						}
+					}
+					if st.invalidKey >= policy.InvalidKeyRejectThreshold {
+						sev := SeverityHigh
+						if st.invalidKey >= policy.InvalidKeyRejectThreshold*3 {
+							sev = SeverityCritical
+						}
+						appendAlert(ThreatAlert{
+							Fingerprint:  "sub2_invalid_key_brute:" + ip,
+							Category:     CategoryBruteForce,
+							Severity:     sev,
+							Title:        fmt.Sprintf("疑似 API Key 字典爆破 / 失效脚本死循环 (%s)", ip),
+							Summary:      fmt.Sprintf("该 IP 在窗口内累计发送 %d 次无效或禁用 Key 请求（阈值 %d）。", st.invalidKey, policy.InvalidKeyRejectThreshold),
+							PlainExplain: "有外部脚本在拿大量无效/已封禁的 sk- 密钥反复试探你的接口，或者老客户客户端卡死循环疯狂重试（极耗网关 CPU）。",
+							ActionGuide:  fmt.Sprintf("检查该 IP 是恶意扫描还是老客户忘换 Key；若属恶意可直接封禁：deny %s;。", ip),
+							Target:       ip,
+							MetricValue:  float64(st.invalidKey),
+							Threshold:    float64(policy.InvalidKeyRejectThreshold),
+							LastSeenAt:   st.lastSeen,
+						})
+					}
+					if st.total >= policy.IPBurstRequestsThreshold {
+						appendAlert(ThreatAlert{
+							Fingerprint:  "sub2_cc_reject_flood:" + ip,
+							Category:     CategoryDDoSFlood,
+							Severity:     SeverityCritical,
+							Title:        fmt.Sprintf("检测到单 IP 高频无效请求洪水攻击 (%s)", ip),
+							Summary:      fmt.Sprintf("该 IP 被入口拦截高达 %d 次（阈值 %d）。", st.total, policy.IPBurstRequestsThreshold),
+							PlainExplain: "典型的应用层 CC/DDoS 攻击或失控机器人，大量垃圾请求撞击入口防火墙。",
+							ActionGuide:  fmt.Sprintf("建议立即在 Nginx 或 Cloudflare WAF 封堵 IP：deny %s;。", ip),
+							Target:       ip,
+							MetricValue:  float64(st.total),
+							Threshold:    float64(policy.IPBurstRequestsThreshold),
+							LastSeenAt:   st.lastSeen,
+						})
+					}
+				}
+				if deletedProbeTotal >= 200 {
+					appendAlert(ThreatAlert{
+						Fingerprint:  "sub2_scanner_deleted_probe",
+						Category:     CategoryScannerProbe,
+						Severity:     SeverityWarning,
+						Title:        fmt.Sprintf("废弃分组与非法模型撞库累计 %d 次", deletedProbeTotal),
+						Summary:      "大量请求指向已被删除的分组（group_deleted）或未授权模型（model_not_allowed）。",
+						PlainExplain: "说明外界有人在用字典枚举你站里隐藏的模型名/分组，或曾下架的旧渠道仍有客户端未下线。",
+						ActionGuide:  "对照可疑 IP 榜排查来源，如为匿名扫描请开启 Cloudflare 拦截。",
+						Target:       "Ingress Scanner",
+						MetricValue:  float64(deletedProbeTotal),
+						Threshold:    200,
+						LastSeenAt:   now,
+					})
+				}
+			}
+		} else {
+			cancel()
+		}
+	}
+
+	// C. 审计日志：登录 401/403 爆破 & 后台高危操作 (audit_logs)
+	if has["audit_logs"] {
+		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rows, err := db.QueryContext(qCtx, `
+			SELECT COALESCE(client_ip, ''), COUNT(*)::bigint, MAX(created_at)
+			FROM audit_logs
+			WHERE created_at >= $1
+			  AND action IN ('auth.login', 'auth.token.refresh')
+			  AND status_code IN (401, 403, 429)
+			  AND COALESCE(client_ip, '') <> ''
+			GROUP BY 1
+			HAVING COUNT(*) >= 15
+			ORDER BY 2 DESC
+			LIMIT 20`, since)
+		if err == nil {
+			for rows.Next() {
+				var ip string
+				var cnt int64
+				var latest sql.NullTime
+				if err := rows.Scan(&ip, &cnt, &latest); err != nil {
+					continue
+				}
+				if isTrustedIP != nil && isTrustedIP(ip) {
+					continue
+				}
+				item := getIP(ip)
+				if item != nil {
+					item.Auth401Hits += cnt
+					if latest.Valid && latest.Time.After(item.LastSeenAt) {
+						item.LastSeenAt = latest.Time
+					}
+					addIPReason(item, fmt.Sprintf("登录/令牌接口连续失败 %d 次 (401/429)", cnt))
+				}
+				if cnt >= policy.BruteForce401Threshold {
+					sev := SeverityHigh
+					if cnt >= policy.BruteForce401Threshold*3 {
+						sev = SeverityCritical
+					}
+					appendAlert(ThreatAlert{
+						Fingerprint:  "sub2_auth_brute:" + ip,
+						Category:     CategoryBruteForce,
+						Severity:     sev,
+						Title:        fmt.Sprintf("Sub2API 账号密码 / Token 爆破攻击 (%s)", ip),
+						Summary:      fmt.Sprintf("IP %s 触发登录或续期鉴权失败 %d 次（阈值 %d）。", ip, cnt, policy.BruteForce401Threshold),
+						PlainExplain: "攻击者在高频撞库猜测用户邮箱和密码，或者某个旧前端标签页卡死在疯狂刷新失效 Token。",
+						ActionGuide:  fmt.Sprintf("建议确认 Nginx 已挂载 sub2api-risk-guard 认证限流，并将异常高频攻击 IP 加入黑名单：deny %s;。", ip),
+						Target:       ip,
+						MetricValue:  float64(cnt),
+						Threshold:    float64(policy.BruteForce401Threshold),
+						LastSeenAt:   latest.Time,
+					})
+				}
+			}
+			if rowsErr := rows.Err(); rowsErr != nil && e.log != nil {
+				e.log.Warn("query audit_logs auth rows", "err", rowsErr)
+			}
+			rows.Close()
+		}
+		cancel()
+
+		// 最近后台高危管理操作
+		qCtx2, cancel2 := context.WithTimeout(ctx, 4*time.Second)
+		arows, err2 := db.QueryContext(qCtx2, `
+			SELECT COALESCE(actor_email, ''), COALESCE(action, ''), COALESCE(path, ''),
+			       COALESCE(client_ip, ''), COALESCE(status_code, 0), created_at
+			FROM audit_logs
+			WHERE created_at >= $1
+			  AND (action LIKE 'admin.%' OR action = 'keys.delete')
+			ORDER BY created_at DESC
+			LIMIT 25`, since)
+		if err2 == nil {
+			var deleteCount int64
+			for arows.Next() {
+				var actor, action, path, ip string
+				var code int
+				var created time.Time
+				if err := arows.Scan(&actor, &action, &path, &ip, &code, &created); err != nil {
+					continue
+				}
+				if action == "keys.delete" {
+					deleteCount++
+				}
+				resp.AdminAudits = append(resp.AdminAudits, AdminAuditItem{
+					ActorMasked: maskEmail(actor),
+					Action:      action,
+					Path:        path,
+					ClientIP:    ip,
+					StatusCode:  code,
+					PlainLabel:  explainAuditAction(action),
+					CreatedAt:   created,
+				})
+			}
+			arowsErr := arows.Err()
+			arows.Close()
+			if arowsErr != nil {
+				if e.log != nil {
+					e.log.Warn("query audit_logs admin rows", "err", arowsErr)
+				}
+			} else if deleteCount >= 20 {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_mass_key_delete",
+					Category:     CategoryAdminAudit,
+					Severity:     SeverityWarning,
+					Title:        fmt.Sprintf("窗口内高频删除 API Key (%d 次)", deleteCount),
+					Summary:      "短时间内发生大量 keys.delete 动作，需核对是否为脚本自动化操作或账号被盗删 Key。",
+					PlainExplain: "正常个人用户很少一小时删几十个 Key；如果数量暴增，可能是有人盗号清理现场或客户端故障。",
+					ActionGuide:  "在下方「后台高危审计」确认操作人与来源 IP 是否可信。",
+					Target:       "keys.delete",
+					MetricValue:  float64(deleteCount),
+					Threshold:    20,
+					LastSeenAt:   now,
+				})
+			}
+		}
+		cancel2()
+	}
+
+	// D. 恶意注册与批量小号注册 (users)
+	if has["users"] {
+		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rows, err := db.QueryContext(qCtx, `
+			SELECT COALESCE(email, ''), created_at
+			FROM users
+			WHERE created_at >= $1 AND deleted_at IS NULL
+			ORDER BY created_at DESC
+			LIMIT 500`, since)
+		if err == nil {
+			domainGroups := map[string][]struct {
+				masked string
+				at     time.Time
+			}{}
+			prefixGroups := map[string][]struct {
+				masked string
+				at     time.Time
+			}{}
+			var totalNew int64
+			for rows.Next() {
+				var email string
+				var created time.Time
+				if err := rows.Scan(&email, &created); err != nil {
+					continue
+				}
+				totalNew++
+				parts := strings.Split(strings.ToLower(strings.TrimSpace(email)), "@")
+				if len(parts) != 2 {
+					continue
+				}
+				local, domain := parts[0], parts[1]
+				masked := maskEmail(email)
+				domainGroups[domain] = append(domainGroups[domain], struct {
+					masked string
+					at     time.Time
+				}{masked: masked, at: created})
+				prefix := normalizeRegistrationPrefix(local)
+				if len(prefix) >= 4 {
+					prefixGroups[prefix] = append(prefixGroups[prefix], struct {
+						masked string
+						at     time.Time
+					}{masked: masked, at: created})
+				}
+			}
+			rowsErr := rows.Err()
+			rows.Close()
+			if rowsErr != nil {
+				if e.log != nil {
+					e.log.Warn("query users registration rows", "err", rowsErr)
+				}
+			} else {
+				for domain, members := range domainGroups {
+					if int64(len(members)) < policy.BulkRegisterDomainThreshold {
+						continue
+					}
+					// 常见个人主流邮箱放宽 2 倍阈值，避免正常自然增长误报
+					effectiveThresh := policy.BulkRegisterDomainThreshold
+					if isCommonMailProvider(domain) {
+						effectiveThresh *= 2
+					}
+					if int64(len(members)) < effectiveThresh {
+						continue
+					}
+					samples := make([]string, 0, 4)
+					for i := 0; i < len(members) && i < 4; i++ {
+						samples = append(samples, members[i].masked)
+					}
+					latest := members[0].at
+					resp.BulkRegistrations = append(resp.BulkRegistrations, BulkRegisterCluster{
+						ClusterType:  "domain",
+						Pattern:      "@" + domain,
+						AccountCount: int64(len(members)),
+						SampleEmails: samples,
+						PlainExplain: fmt.Sprintf("同一邮箱域名 @%s 在%s内集中注册了 %d 个新账号，极可能是脚本接码/自建域名批量薅注册赠金。", domain, resp.WindowLabel, len(members)),
+						Severity:     SeverityHigh,
+						LatestAt:     latest,
+					})
+					appendAlert(ThreatAlert{
+						Fingerprint:  "sub2_bulk_reg_domain:" + domain,
+						Category:     CategoryBulkRegister,
+						Severity:     SeverityHigh,
+						Title:        fmt.Sprintf("疑似同域批量注册薅羊毛 (@%s · %d 个)", domain, len(members)),
+						Summary:      fmt.Sprintf("域名 @%s 在 %s 内批量注册 %d 个新号（阈值 %d）。", domain, resp.WindowLabel, len(members), effectiveThresh),
+						PlainExplain: "黑产喜欢自己解析一个域名生成无限个别名邮箱（xxx@abc.xyz），写脚本批量注册领免费试用额度。",
+						ActionGuide:  "在 Sub2API 开启注册邮箱白名单或人机验证（Turnstile），并核查这批账号的赠金余额。",
+						Target:       "@" + domain,
+						MetricValue:  float64(len(members)),
+						Threshold:    float64(effectiveThresh),
+						LastSeenAt:   latest,
+					})
+				}
+
+				for prefix, members := range prefixGroups {
+					if int64(len(members)) < policy.BulkRegisterPrefixThreshold {
+						continue
+					}
+					samples := make([]string, 0, 4)
+					for i := 0; i < len(members) && i < 4; i++ {
+						samples = append(samples, members[i].masked)
+					}
+					latest := members[0].at
+					resp.BulkRegistrations = append(resp.BulkRegistrations, BulkRegisterCluster{
+						ClusterType:  "prefix",
+						Pattern:      prefix + "*",
+						AccountCount: int64(len(members)),
+						SampleEmails: samples,
+						PlainExplain: fmt.Sprintf("发现高度相似前缀 %s*** 批量注册了 %d 个小号（典型机器递增编号注册特征）。", prefix, len(members)),
+						Severity:     SeverityHigh,
+						LatestAt:     latest,
+					})
+					appendAlert(ThreatAlert{
+						Fingerprint:  "sub2_bulk_reg_prefix:" + prefix,
+						Category:     CategoryBulkRegister,
+						Severity:     SeverityHigh,
+						Title:        fmt.Sprintf("发现递增前缀批量注册小号 (%s* · %d 个)", prefix, len(members)),
+						Summary:      fmt.Sprintf("同规律前缀账号在 %s 内新增 %d 个，疑似自动注册机。", resp.WindowLabel, len(members)),
+						PlainExplain: "例如 bot001@、bot002@、bot003@... 这种规律性非常强的邮箱，几乎百分之百是自动注册机在刷号。",
+						ActionGuide:  "立即在 Sub2API 注册设置中开启 Cloudflare Turnstile 验证码与同 IP 注册频率限制。",
+						Target:       prefix + "*",
+						MetricValue:  float64(len(members)),
+						Threshold:    float64(policy.BulkRegisterPrefixThreshold),
+						LastSeenAt:   latest,
+					})
+				}
+			}
+			_ = totalNew
+		}
+		cancel()
+	}
+
+	// E. 资金异常变动：手动加款 / 大额兑换码 / 单用户异常消耗
+	if has["redeem_codes"] {
+		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rows, err := db.QueryContext(qCtx, `
+			SELECT id, COALESCE(type, ''), COALESCE(value, 0), COALESCE(status, ''), COALESCE(used_by, 0),
+			       COALESCE(used_at, created_at), COALESCE(notes, '')
+			FROM redeem_codes
+			WHERE created_at >= $1
+			  AND (type = 'admin_balance' OR value >= $2)
+			ORDER BY COALESCE(used_at, created_at) DESC
+			LIMIT 25`, since, policy.HighValueRedeemUSDThreshold)
+		if err == nil {
+			var adminAdjustCount int64
+			var adminAdjustTotal float64
+			for rows.Next() {
+				var id, usedBy int64
+				var rtype, status, notes string
+				var val float64
+				var at time.Time
+				if err := rows.Scan(&id, &rtype, &val, &status, &usedBy, &at, &notes); err != nil {
+					continue
+				}
+				sev := SeverityWarning
+				kind := "high_value_redeem"
+				explain := fmt.Sprintf("监测到高额兑换码 #%d 变动（面值 $%.2f），请核实确系运营发卡活动。", id, val)
+				if rtype == "admin_balance" {
+					adminAdjustCount++
+					adminAdjustTotal += val
+					kind = "admin_balance_adjust"
+					explain = "管理员人工调整用户余额（非在线支付自动入账）。若非你本人操作，说明管理账号存在越权或盗用风险！"
+					if val >= policy.HighValueRedeemUSDThreshold || val < 0 {
+						sev = SeverityHigh
+					}
+				} else if val >= policy.HighValueRedeemUSDThreshold*3 {
+					sev = SeverityHigh
+				}
+				resp.FundAnomalies = append(resp.FundAnomalies, FundAnomalyItem{
+					Source:       "sub2api_redeem",
+					Kind:         kind,
+					Subject:      fmt.Sprintf("Redeem #%d (User #%d)", id, usedBy),
+					AmountUSD:    val,
+					Detail:       fmt.Sprintf("类型=%s 状态=%s 备注=%s", rtype, status, truncateRunes(notes, 48)),
+					PlainExplain: explain,
+					Severity:     sev,
+					OccurredAt:   at,
+				})
+			}
+			rowsErr := rows.Err()
+			rows.Close()
+			if rowsErr != nil {
+				if e.log != nil {
+					e.log.Warn("query redeem_codes rows", "err", rowsErr)
+				}
+			} else if adminAdjustCount >= 5 || adminAdjustTotal >= policy.HighValueRedeemUSDThreshold*5 {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_admin_balance_surge",
+					Category:     CategoryFundAnomaly,
+					Severity:     SeverityHigh,
+					Title:        fmt.Sprintf("窗口内高频/大额后台人工调账 (%d 笔 · 合计 $%.2f)", adminAdjustCount, adminAdjustTotal),
+					Summary:      fmt.Sprintf("%s内存在多笔 admin_balance 人工余额变动。", resp.WindowLabel),
+					PlainExplain: "人工给用户加减余额是不经过支付网关直接发钱的高敏动作，需要确认是否为站长本人操作。",
+					ActionGuide:  "核对「资金与支付异动」页签与 Sub2API 后台「用户管理 -> 余额记录」，如有非本人调账立即修改管理员密码。",
+					Target:       "admin_balance",
+					MetricValue:  adminAdjustTotal,
+					Threshold:    policy.HighValueRedeemUSDThreshold * 5,
+					LastSeenAt:   now,
+				})
+			}
+		}
+		cancel()
+	}
+
+	// F. 支付回调与订单异常 (payment_orders & payment_audit_logs)
+	if has["payment_orders"] {
+		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rows, err := db.QueryContext(qCtx, `
+			SELECT id, COALESCE(order_type, ''), COALESCE(payment_type, ''), COALESCE(status, ''),
+			       COALESCE(amount, 0), COALESCE(refund_amount, 0), COALESCE(force_refund, false),
+			       COALESCE(client_ip, ''), COALESCE(user_email, ''), COALESCE(failed_reason, ''), created_at
+			FROM payment_orders
+			WHERE created_at >= $1
+			  AND (status = 'FAILED' OR refund_amount > 0 OR force_refund = true OR amount >= $2)
+			ORDER BY created_at DESC
+			LIMIT 25`, since, policy.LargePaymentUSDThreshold)
+		if err == nil {
+			var failedCount int64
+			for rows.Next() {
+				var id int64
+				var oType, pType, status, ip, email, failReason string
+				var amt, refund float64
+				var forceRefund bool
+				var created time.Time
+				if err := rows.Scan(&id, &oType, &pType, &status, &amt, &refund, &forceRefund, &ip, &email, &failReason, &created); err != nil {
+					continue
+				}
+				sev := SeverityWarning
+				kind := "large_order"
+				explain := fmt.Sprintf("检测到单笔大额订单 #$%.2f，建议确认资金正常到账且无刷单欺诈。", amt)
+				if status == "FAILED" {
+					failedCount++
+					kind = "callback_failed"
+					sev = SeverityHigh
+					explain = "支付网关或回调验证失败（常见原因：支付密钥配置错、回调验签未通过、网络超时或伪造假回调请求）。"
+				} else if forceRefund || refund > 0 {
+					kind = "order_refund"
+					sev = SeverityHigh
+					explain = fmt.Sprintf("发生订单退款或强制退款 ($%.2f)，需确认支付通道是否真的完成原路退回且未重复扣款。", refund)
+				}
+				resp.PaymentAnomalies = append(resp.PaymentAnomalies, PaymentAnomalyItem{
+					OrderID:      id,
+					Kind:         kind,
+					Status:       status,
+					PaymentType:  pType,
+					ClientIP:     ip,
+					UserMasked:   maskEmail(email),
+					Amount:       amt,
+					RefundAmount: refund,
+					Detail:       truncateRunes(strings.TrimSpace(failReason), 80),
+					PlainExplain: explain,
+					Severity:     sev,
+					OccurredAt:   created,
+				})
+			}
+			rowsErr := rows.Err()
+			rows.Close()
+			if rowsErr != nil {
+				if e.log != nil {
+					e.log.Warn("query payment_orders anomaly rows", "err", rowsErr)
+				}
+			} else if failedCount > 0 {
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_payment_failed",
+					Category:     CategoryPaymentAnomaly,
+					Severity:     SeverityHigh,
+					Title:        fmt.Sprintf("检测到 %d 笔支付回调/下单失败订单 (FAILED)", failedCount),
+					Summary:      fmt.Sprintf("%s内共有 %d 笔支付订单处于 FAILED 状态，可能影响用户充值体验或存在异常回调。", resp.WindowLabel, failedCount),
+					PlainExplain: "用户付了钱但系统没收到合法回调，或有人故意发假回调探测支付接口。",
+					ActionGuide:  "去下方「资金与支付异动」查看具体订单号和 failed_reason，排查 AlimPay/Stripe/易支付异步通知地址是否通畅、签名密钥是否一致。",
+					Target:       "payment_orders",
+					MetricValue:  float64(failedCount),
+					Threshold:    1,
+					LastSeenAt:   now,
+				})
+			}
+		}
+		cancel()
+
+		// 同 IP 恶意取消/超时刷单检测
+		qCtx2, cancel2 := context.WithTimeout(ctx, 4*time.Second)
+		crows, err2 := db.QueryContext(qCtx2, `
+			SELECT COALESCE(client_ip, ''), COUNT(*)::bigint, MAX(created_at)
+			FROM payment_orders
+			WHERE created_at >= $1
+			  AND status IN ('CANCELLED', 'EXPIRED')
+			  AND COALESCE(client_ip, '') <> ''
+			GROUP BY 1
+			HAVING COUNT(*) >= $2
+			ORDER BY 2 DESC
+			LIMIT 15`, since, policy.PaymentCancelBurstThreshold)
+		if err2 == nil {
+			for crows.Next() {
+				var ip string
+				var cnt int64
+				var latest time.Time
+				if err := crows.Scan(&ip, &cnt, &latest); err != nil {
+					continue
+				}
+				if isTrustedIP != nil && isTrustedIP(ip) {
+					continue
+				}
+				item := getIP(ip)
+				addIPReason(item, fmt.Sprintf("高频创建未支付/取消订单 (%d 笔)", cnt))
+				resp.PaymentAnomalies = append(resp.PaymentAnomalies, PaymentAnomalyItem{
+					Kind:         "cancel_burst",
+					Status:       "CANCELLED/EXPIRED",
+					ClientIP:     ip,
+					Detail:       fmt.Sprintf("同一 IP 创建 %d 笔未完成订单", cnt),
+					PlainExplain: "有人在反复拉起支付二维码又不付款，用来占满支付网关限流额度或恶意扫单。",
+					Severity:     SeverityWarning,
+					OccurredAt:   latest,
+				})
+				appendAlert(ThreatAlert{
+					Fingerprint:  "sub2_payment_cancel_burst:" + ip,
+					Category:     CategoryPaymentAnomaly,
+					Severity:     SeverityWarning,
+					Title:        fmt.Sprintf("同 IP 高频拉起支付未付款/取消 (%s · %d 笔)", ip, cnt),
+					Summary:      fmt.Sprintf("IP %s 在 %s 内产生 %d 笔 CANCELLED/EXPIRED 订单。", ip, resp.WindowLabel, cnt),
+					PlainExplain: "常见于脚本恶意占用支付二维码通道额度或试图寻找支付并发漏洞。",
+					ActionGuide:  fmt.Sprintf("核查该 IP 用户行为，必要时在 Nginx 限流或封禁 %s。", ip),
+					Target:       ip,
+					MetricValue:  float64(cnt),
+					Threshold:    float64(policy.PaymentCancelBurstThreshold),
+					LastSeenAt:   latest,
+				})
+			}
+			if crowsErr := crows.Err(); crowsErr != nil && e.log != nil {
+				e.log.Warn("query payment_orders cancel burst rows", "err", crowsErr)
+			}
+			crows.Close()
+		}
+		cancel2()
+	}
+
+	// G. API Key 多 IP 并发盗刷 & 单 IP / 单用户高频消耗 (usage_logs)
+	if has["usage_logs"] {
+		// 1. Key 多 IP 盗刷
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rows, err := db.QueryContext(qCtx, `
+			SELECT api_key_id, user_id,
+			       COUNT(DISTINCT NULLIF(ip_address, ''))::bigint AS distinct_ips,
+			       COUNT(*)::bigint AS reqs,
+			       COALESCE(SUM(actual_cost), 0) AS cost_usd,
+			       MAX(created_at) AS latest
+			FROM usage_logs
+			WHERE created_at >= $1 AND api_key_id > 0
+			GROUP BY api_key_id, user_id
+			HAVING COUNT(DISTINCT NULLIF(ip_address, '')) >= $2
+			ORDER BY distinct_ips DESC, reqs DESC
+			LIMIT 20`, since, policy.KeyMultiIPThreshold)
+		if err == nil {
+			for rows.Next() {
+				var keyID, userID, distinctIPs, reqs int64
+				var costUSD float64
+				var latest time.Time
+				if err := rows.Scan(&keyID, &userID, &distinctIPs, &reqs, &costUSD, &latest); err != nil {
+					continue
+				}
+				resp.KeyAbuses = append(resp.KeyAbuses, KeyAbuseItem{
+					APIKeyID:      keyID,
+					UserID:        userID,
+					DistinctIPs:   distinctIPs,
+					Requests:      reqs,
+					ActualCostUSD: costUSD,
+					PlainExplain:  fmt.Sprintf("同一把 API Key (#%d) 短时间内从 %d 个不同国家/地区 IP 同时发起请求，极大概率已经泄漏或被转卖多人共享。", keyID, distinctIPs),
+					LastSeenAt:    latest,
+				})
+				sev := SeverityWarning
+				if distinctIPs >= policy.KeyMultiIPThreshold*2 || costUSD >= policy.HighCostUserUSDThreshold {
+					sev = SeverityHigh
+				}
+				appendAlert(ThreatAlert{
+					Fingerprint:  fmt.Sprintf("sub2_key_multi_ip:%d", keyID),
+					Category:     CategoryKeyAbuse,
+					Severity:     sev,
+					Title:        fmt.Sprintf("API Key #%d 疑似泄漏或多人并发盗刷 (%d 个 IP)", keyID, distinctIPs),
+					Summary:      fmt.Sprintf("用户 #%d 的 Key #%d 在 %s 内跨越 %d 个不同 IP，消耗 $%.2f（%d 次）。", userID, keyID, resp.WindowLabel, distinctIPs, costUSD, reqs),
+					PlainExplain: "一把正常的个人 Key 通常只有 1-2 个固定 IP。突然同时从几十个 IP 并发请求，通常是 Key 传上 GitHub 泄漏或被拿去当共享号池二道贩卖。",
+					ActionGuide:  "在 Sub2API 用户管理找到该用户与对应 Key ID，配置 IP 白名单或通知客户立即重置密钥。",
+					Target:       fmt.Sprintf("Key #%d (User #%d)", keyID, userID),
+					MetricValue:  float64(distinctIPs),
+					Threshold:    float64(policy.KeyMultiIPThreshold),
+					LastSeenAt:   latest,
+				})
+			}
+			if rowsErr := rows.Err(); rowsErr != nil && e.log != nil {
+				e.log.Warn("query usage_logs key multi-ip rows", "err", rowsErr)
+			}
+			rows.Close()
+		}
+		cancel()
+
+		// 2. 单用户高额消耗异常 (资金异动)
+		qCtx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
+		urows, err2 := db.QueryContext(qCtx2, `
+			SELECT user_id, COUNT(*)::bigint, COALESCE(SUM(actual_cost), 0), MAX(created_at)
+			FROM usage_logs
+			WHERE created_at >= $1
+			GROUP BY user_id
+			HAVING COALESCE(SUM(actual_cost), 0) >= $2
+			ORDER BY 3 DESC
+			LIMIT 15`, since, policy.HighCostUserUSDThreshold)
+		if err2 == nil {
+			for urows.Next() {
+				var uid, reqs int64
+				var costUSD float64
+				var latest time.Time
+				if err := urows.Scan(&uid, &reqs, &costUSD, &latest); err != nil {
+					continue
+				}
+				resp.FundAnomalies = append(resp.FundAnomalies, FundAnomalyItem{
+					Source:       "sub2api_usage",
+					Kind:         "high_spend_user",
+					Subject:      fmt.Sprintf("User #%d", uid),
+					AmountUSD:    costUSD,
+					Detail:       fmt.Sprintf("%s内消耗 $%.2f（共 %d 次请求）", resp.WindowLabel, costUSD, reqs),
+					PlainExplain: "单一用户在短窗口内高速烧钱。如果是正常大客户请忽略；如果是 0 元购/优惠号或 Key 被盗刷需及时止损。",
+					Severity:     SeverityWarning,
+					OccurredAt:   latest,
+				})
+			}
+			if urowsErr := urows.Err(); urowsErr != nil && e.log != nil {
+				e.log.Warn("query usage_logs high-spend rows", "err", urowsErr)
+			}
+			urows.Close()
+		}
+		cancel2()
+
+		// 3. 单 IP 疯狂高频请求 (入榜可疑 IP)
+		qCtx3, cancel3 := context.WithTimeout(ctx, 5*time.Second)
+		iprows, err3 := db.QueryContext(qCtx3, `
+			SELECT COALESCE(ip_address, ''), COUNT(*)::bigint, MAX(created_at)
+			FROM usage_logs
+			WHERE created_at >= $1 AND COALESCE(ip_address, '') <> ''
+			GROUP BY 1
+			HAVING COUNT(*) >= $2
+			ORDER BY 2 DESC
+			LIMIT 15`, since, policy.IPBurstRequestsThreshold)
+		if err3 == nil {
+			for iprows.Next() {
+				var ip string
+				var reqs int64
+				var latest time.Time
+				if err := iprows.Scan(&ip, &reqs, &latest); err != nil {
+					continue
+				}
+				if isTrustedIP != nil && isTrustedIP(ip) {
+					continue
+				}
+				item := getIP(ip)
+				if item != nil {
+					item.UsageRequests = reqs
+					if latest.After(item.LastSeenAt) {
+						item.LastSeenAt = latest
+					}
+					addIPReason(item, fmt.Sprintf("高频接口请求 (%d 次)", reqs))
+				}
+			}
+			if iprowsErr := iprows.Err(); iprowsErr != nil && e.log != nil {
+				e.log.Warn("query usage_logs burst-ip rows", "err", iprowsErr)
+			}
+			iprows.Close()
+		}
+		cancel3()
+	}
+}
+
+func (e *Engine) hydratePersistedAlerts(alerts []ThreatAlert, now time.Time) {
+	if e.store == nil || len(alerts) == 0 {
+		return
+	}
+	stored, _, err := e.store.ListEvents(storage.SecurityEventFilter{Page: 1, PageSize: 200})
+	if err != nil {
+		return
+	}
+	byFP := make(map[string]storage.SecurityEvent, len(stored))
+	for _, s := range stored {
+		byFP[s.Fingerprint] = s
+	}
+	for i := range alerts {
+		if s, ok := byFP[alerts[i].Fingerprint]; ok {
+			alerts[i].ID = s.ID
+			alerts[i].OccurrenceCount = s.OccurrenceCount
+			alerts[i].Acknowledged = s.Acknowledged
+			alerts[i].NotifiedAt = s.NotifiedAt
+			if !s.FirstSeenAt.IsZero() {
+				alerts[i].FirstSeenAt = s.FirstSeenAt
+			}
+			_ = now
+		}
+	}
+}
+
+const sub2TableCacheTTL = 5 * time.Minute
+
+type sub2TableCacheEntry struct {
+	expiresAt time.Time
+	tables    map[string]bool
+}
+
+var (
+	sub2TableCacheMu sync.Mutex
+	sub2TableCache   = map[*sql.DB]sub2TableCacheEntry{}
+)
+
+// ClearSub2TableCache drops cached Sub2API table existence entries for db
+// (or all cached DB pools when db is nil).
+func ClearSub2TableCache(db *sql.DB) {
+	sub2TableCacheMu.Lock()
+	defer sub2TableCacheMu.Unlock()
+	if db == nil {
+		clear(sub2TableCache)
+		return
+	}
+	delete(sub2TableCache, db)
+}
+
+func resolveSub2Tables(ctx context.Context, db *sql.DB, names []string) map[string]bool {
+	now := time.Now()
+	sub2TableCacheMu.Lock()
+	if entry, ok := sub2TableCache[db]; ok && now.Before(entry.expiresAt) {
+		allPresent := true
+		out := make(map[string]bool, len(names))
+		for _, name := range names {
+			val, exists := entry.tables[name]
+			if !exists {
+				allPresent = false
+				break
+			}
+			out[name] = val
+		}
+		if allPresent {
+			sub2TableCacheMu.Unlock()
+			return out
+		}
+	}
+	sub2TableCacheMu.Unlock()
+
+	has, ok := batchQuerySub2Tables(ctx, db, names)
+	if !ok {
+		has = make(map[string]bool, len(names))
+		for _, tbl := range names {
+			has[tbl] = sub2TableExists(ctx, db, tbl)
+		}
+	}
+
+	copied := make(map[string]bool, len(has))
+	for k, v := range has {
+		copied[k] = v
+	}
+	sub2TableCacheMu.Lock()
+	for cachedDB, entry := range sub2TableCache {
+		if !now.Before(entry.expiresAt) {
+			delete(sub2TableCache, cachedDB)
+		}
+	}
+	sub2TableCache[db] = sub2TableCacheEntry{
+		expiresAt: now.Add(sub2TableCacheTTL),
+		tables:    copied,
+	}
+	sub2TableCacheMu.Unlock()
+	return has
+}
+
+func batchQuerySub2Tables(ctx context.Context, db *sql.DB, names []string) (map[string]bool, bool) {
+	if db == nil || len(names) == 0 {
+		return nil, false
+	}
+	placeholders := make([]string, len(names))
+	args := make([]any, len(names))
+	for i, name := range names {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = name
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	query := "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (" + strings.Join(placeholders, ", ") + ")"
+	rows, err := db.QueryContext(qCtx, query, args...)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+
+	out := make(map[string]bool, len(names))
+	for _, name := range names {
+		out[name] = false
+	}
+	for rows.Next() {
+		var tbl string
+		if err := rows.Scan(&tbl); err == nil {
+			out[tbl] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func sub2TableExists(ctx context.Context, db *sql.DB, table string) bool {
+	var exists bool
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := db.QueryRowContext(qCtx, "SELECT to_regclass('public.' || $1) IS NOT NULL", table).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
+
+func queryRowTimeout(ctx context.Context, db *sql.DB, query string, dest ...any) error {
+	qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return db.QueryRowContext(qCtx, query).Scan(dest...)
+}
+
+func computeSecurityScore(critical, high, warning int, sub2Connected bool) int {
+	score := 100
+	score -= critical * 22
+	score -= high * 10
+	score -= warning * 4
+	if !sub2Connected && score > 85 {
+		score = 85
+	}
+	if score < 0 {
+		score = 0
+	}
+	return score
+}
+
+func buildDefenseCards(resp *OverviewResponse, alerts []ThreatAlert) []DefenseCard {
+	countByCat := map[string]int{}
+	maxSevByCat := map[string]string{}
+	for _, a := range alerts {
+		if a.Acknowledged {
+			continue
+		}
+		countByCat[a.Category]++
+		if severityRank(a.Severity) > severityRank(maxSevByCat[a.Category]) {
+			maxSevByCat[a.Category] = a.Severity
+		}
+	}
+
+	statusOf := func(cat string, fallbackValue, subText, tip string) DefenseCard {
+		cnt := countByCat[cat]
+		status := "healthy"
+		switch maxSevByCat[cat] {
+		case SeverityCritical:
+			status = SeverityCritical
+		case SeverityHigh, SeverityWarning:
+			status = SeverityWarning
+		}
+		return DefenseCard{
+			Category:     cat,
+			Label:        CategoryLabel(cat),
+			Status:       status,
+			AlertCount:   cnt,
+			PrimaryValue: fallbackValue,
+			SubText:      subText,
+			PlainTip:     tip,
+		}
+	}
+
+	serverVal := fmt.Sprintf("CPU %.0f%% · 内存 %.0f%%", resp.ServerHealth.CPUUsagePercent, resp.ServerHealth.MemoryUsagePercent)
+	if !resp.Capabilities.Sub2APIConnected {
+		serverVal = fmt.Sprintf("OPS 内存 %.1f MB", resp.ServerHealth.OPSMemAllocMB)
+	}
+
+	return []DefenseCard{
+		statusOf(
+			CategoryServerAnomaly,
+			serverVal,
+			fmt.Sprintf("DB=%v Redis=%v 队列=%d", resp.ServerHealth.DBOK, resp.ServerHealth.RedisOK, resp.ServerHealth.ConcurrencyQueueDepth),
+			"监测 Sub2API 与 OPS 服务器的 CPU、内存、数据库/Redis 健康及排队积压，防止宕机。",
+		),
+		statusOf(
+			CategoryDDoSFlood,
+			fmt.Sprintf("%.1f QPS", resp.ServerHealth.QPS),
+			fmt.Sprintf("429=%d · 529=%d · 可疑IP=%d", resp.ServerHealth.Upstream429Count, resp.ServerHealth.Upstream529Count, len(resp.SuspiciousIPs)),
+			"捕捉高并发洪水、上游限流飙升及高频无效请求撞击，帮助第一时间决定是否开启 CF 五秒盾。",
+		),
+		statusOf(
+			CategoryBruteForce,
+			fmt.Sprintf("%d 个爆破警报", countByCat[CategoryBruteForce]),
+			fmt.Sprintf("可疑来源 IP 榜共 %d 个", len(resp.SuspiciousIPs)),
+			"识别管理后台/用户登录 401 撞库、无效 sk- Key 字典枚举以及 OPS 触发的 429 拦截。",
+		),
+		statusOf(
+			CategoryBulkRegister,
+			fmt.Sprintf("%d 组异常聚类", len(resp.BulkRegistrations)),
+			"监测同邮箱域名/递增前缀小号",
+			"抓出使用临时域名或 bot01/bot02 递增账号批量薅试用赠金的脚本军团。",
+		),
+		statusOf(
+			CategoryFundAnomaly,
+			fmt.Sprintf("%d 条资金异动", len(resp.FundAnomalies)),
+			"覆盖人工调账、高额卡密与渠道归零",
+			"盯住 admin_balance 后台改余额、大额兑换、单户暴刷扣费以及供货上游余额见底。",
+		),
+		statusOf(
+			CategoryPaymentAnomaly,
+			fmt.Sprintf("%d 条支付异动", len(resp.PaymentAnomalies)),
+			"覆盖回调失败、退款与刷单取消",
+			"发现网关验签失败导致的 FAILED 掉单、恶意狂刷未付款订单以及强制退款流水。",
+		),
+		statusOf(
+			CategoryKeyAbuse,
+			fmt.Sprintf("%d 把异常复用 Key", len(resp.KeyAbuses)),
+			fmt.Sprintf("单 Key ≥%d 个不同 IP", resp.Policy.KeyMultiIPThreshold),
+			"同一把 API Key 短时内多地多 IP 并发调用，常是客户 Key 泄露或被拿去非法共享。",
+		),
+		statusOf(
+			CategoryAdminAudit,
+			fmt.Sprintf("%d 条审计动作", len(resp.AdminAudits)),
+			fmt.Sprintf("删Key/管理变更 · 探针预警=%d", countByCat[CategoryScannerProbe]),
+			"透明回放 Sub2API 后台关键修改与删除动作，防止管理账号被盗或误操作无人察觉。",
+		),
+	}
+}
+
+func (e *Engine) buildPostureChecks(resp *OverviewResponse) []PostureCheck {
+	authOn := true
+	if e.authEnabled != nil {
+		authOn = e.authEnabled()
+	}
+	schedMode := "observe"
+	if e.schedMode != nil && strings.TrimSpace(e.schedMode()) != "" {
+		schedMode = e.schedMode()
+	}
+
+	checks := []PostureCheck{
+		{
+			Key:         "ops_auth",
+			Title:       "控制台管理员密码与登录限流",
+			Status:      boolCheckStatus(authOn, "pass", "fail"),
+			Summary:     boolCheckSummary(authOn, "已启用管理员 JWT 鉴权及 10 分钟 10 次失败自动 429 防爆破保护。", "警告：内置登录鉴权已关闭！任何访问到该地址的人均可直接操作控制台。"),
+			BeginnerTip: "公网挂载务必保持 AUTH_ENABLED=true 并使用 16 位以上强密码，勿将管理端裸露在无保护的 HTTP 端口。",
+		},
+		{
+			Key:         "sub2api_link",
+			Title:       "Sub2API 主站只读安全观测联动",
+			Status:      boolCheckStatus(resp.Capabilities.Sub2APIConnected, "pass", "warn"),
+			Summary:     boolCheckSummary(resp.Capabilities.Sub2APIConnected, fmt.Sprintf("已接入主站安全遥测（可用关键表 %d/8 张，严格只读查询不改数据）。", len(resp.Capabilities.AvailableTables)), "尚未连接 Sub2API 数据库，目前仅启用本机与上游渠道风控；连接后即可监测 DDoS/注册/支付异常。"),
+			BeginnerTip: "新站长只需给 OPS 分配 Sub2API PostgreSQL 只读账号即可安全观测，完全不怕误改主站数据。",
+		},
+		{
+			Key:         "auto_notify",
+			Title:       "实时威胁多渠道自动报警",
+			Status:      boolCheckStatus(resp.Policy.AutoNotify && e.dispatcher != nil, "pass", "warn"),
+			Summary:     boolCheckSummary(resp.Policy.AutoNotify, fmt.Sprintf("已开启自动报警（%s 及以上自动推送，冷却 %d 分钟防刷屏）。", resp.Policy.NotifyMinSeverity, resp.Policy.CooldownMinutes), "自动报警开关未打开，发现攻击时只能进控制台查看，无法主动发 TG/飞书通知。"),
+			BeginnerTip: "建议在「系统设置 -> 通知渠道」配置 Telegram 或飞书机器人并勾选「安全防护告警」事件，遇事秒级通知手机。",
+		},
+		{
+			Key:         "scheduler_mode",
+			Title:       "调度器写库安全护栏",
+			Status:      boolCheckStatus(schedMode == "observe", "pass", "warn"),
+			Summary:     fmt.Sprintf("当前自适应调度档位为 %s（仅观察时对主站零写回）。", schedMode),
+			BeginnerTip: "新手刚起步建议保持 observe 只观察模式熟悉流量与报错规律，确认无误后再按需开启 priority 调权。",
+		},
+		{
+			Key:         "active_threats",
+			Title:       "当前未处理高危/严重告警",
+			Status:      countCheckStatus(resp.CriticalCount, resp.HighCount),
+			Summary:     fmt.Sprintf("严重 %d 条、高危 %d 条、预警 %d 条。", resp.CriticalCount, resp.HighCount, resp.WarningCount),
+			BeginnerTip: "看到严重或高危告警不要慌，先展开对应条目看「新手处置指南」，排查封 IP 或改密后点「已处理」。",
+		},
+	}
+	return checks
+}
+
+// BuildGlossary 返回专为 Sub2API 站长编写的白话故障排查与安全术语百科（覆盖 HTTP 4xx/5xx、CDN 网关、AI 接口计费、调度及反代防御）。
+func BuildGlossary() []GlossaryEntry {
+	return []GlossaryEntry{
+		// ===== 分类 1：HTTP 4xx 客户端与权限（11 条） =====
+		{
+			Term:        "400 Bad Request",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "请求参数、JSON 格式或协议不兼容",
+			Explanation: "请求格式不符合接口要求，最常见原因：客户端传了损坏的 JSON、混用了 OpenAI（/v1/chat/completions）和 Claude（/v1/messages）或 Gemini 的请求路径、参数类型不对，或上传图片 base64 编码不完整。",
+			ActionTip:   "核对客户端选择的「接口协议/格式」是否与模型分组一致；让用户把客户端升级到最新版后重试。",
+		},
+		{
+			Term:        "401 Unauthorized",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "身份未认证、API Key 无效或令牌过期",
+			Explanation: "服务端没有认出调用者身份：客户端漏带 Authorization: Bearer 请求头、sk- Key 拼写错或前后多复制了空格、Key 已被停用/过期，或管理后台登录令牌失效。",
+			ActionTip:   "排查客户端填入的 API Key 是否完整有效；若发现单个 IP 每秒高频刷 401，大概率是脚本爆破。",
+		},
+		{
+			Term:        "402 Payment Required",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "账户余额不足或订阅套餐额度已耗尽",
+			Explanation: "明确要求付款或充值：可能是提问客户自身在本站的额度用完了，也可能是上游渠道/官方账号本身欠费、赠金过期触发了上游 402。",
+			ActionTip:   "先查触发 402 的是「用户余额不足」还是上游渠道返回：上游 402 需立即给渠道充值或下线切换备用。",
+		},
+		{
+			Term:        "403 Forbidden",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "身份已识别但权限不足、被 WAF 或地区封锁拦截",
+			Explanation: "跟 401 不同，403 代表「服务器认识你是谁，但明确拒绝放行」：常见原因包括 ① Key 绑定的分组或白名单不允许访问该模型；② 出口/上游 IP 落在非支持地区（如香港直连 OpenAI/Claude）被官方直接 403；③ 触发了 Cloudflare 人机盾/WAF 规则或上游账号被风控封禁。",
+			ActionTip:   "区分站内拦截与上游拒连：站内检查 Key 分组与 IP 白名单；上游 403 优先换合规地区代理出口或测试渠道可用性。",
+		},
+		{
+			Term:        "404 Not Found",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "接口路径拼写错误或目标模型不存在",
+			Explanation: "最常见原因是客户端 Base URL 末尾重复填了 /v1（最终拼成 /v1/v1/chat/completions），或填错模型名称（如把站点实际支持的模型ID写多写少字符），也可能是分组已被删除。",
+			ActionTip:   "检查客户端 Base URL 是否按要求只填到域名或 /v1；并在模型广场对照准确模型 ID 名称。",
+		},
+		{
+			Term:        "405 Method Not Allowed",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "HTTP 请求方法不被当前接口允许",
+			Explanation: "路径存在但用错了请求动作（如接口只接收 POST 却发了 GET）。高频诱因：① 直接在浏览器地址栏打开 API 接口默认发送 GET 必报 405；② 客户端只填了站首页地址漏配路径；③ 反代或 CDN 将 http 301/302 重定向到 https 时把原本的 POST 请求意外降级成了 GET。",
+			ActionTip:   "客户端务必填完整 https:// 地址避免 http 重定向丢掉 POST 方法；不要直接拿浏览器打开推理接口测试。",
+		},
+		{
+			Term:        "408 Request Timeout",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "客户端发送完整请求包超时中断",
+			Explanation: "请求到达网关后，客户端迟迟未能把完整请求体传完导致超时关闭。常见于弱网上传大图片/长上下文，或本地代理软件卡死断开。",
+			ActionTip:   "提示用户检查本地网络代理，图片或长文本适当压缩后再发送；同步确认服务端反代 client_body_timeout 设置合理。",
+		},
+		{
+			Term:        "413 Payload Too Large",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "单次请求体积过大超出网关上限",
+			Explanation: "单次带了过多高清原图、超大 PDF 或几十万字上下文，请求体体积突破 Nginx 的 client_max_body_size 或后端单包 10MB 限制被网关直接拒绝。",
+			ActionTip:   "精简历史对话或压缩上传图片；若业务需要传超大文件，可在 Nginx 适度调大 client_max_body_size。",
+		},
+		{
+			Term:        "422 Unprocessable Entity",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "JSON 语法合法但字段校验未通过",
+			Explanation: "FastAPI / Pydantic 或上游严格校验器返回：比如 temperature 超过范围、max_tokens 为负数、assistant/user 对话角色未交替，或工具调用 tool_call_id 缺少对应的 tool 响应消息。",
+			ActionTip:   "多为第三方客户端插件或 Agent 截断历史记录导致，清理异常上下文开启新会话通常即可恢复。",
+		},
+		{
+			Term:        "429 Too Many Requests",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "请求频率、并发或 TPM/RPM 触发限流",
+			Explanation: "单位时间内发得太快或并发过高：可能是客户触发了你设置的 RPM/并发上限，也可能是上游渠道或官方账号本身吃满了速率上限（TPM/RPM）被暂时退避。",
+			ActionTip:   "分清限流来源：上游 429 可在「动态调度」启用平滑降权并补充更多同组渠道分流；用户级 429 适当放宽限流阈值。",
+		},
+		{
+			Term:        "499 Client Closed Request",
+			Category:    "HTTP 4xx 客户端与权限",
+			PlainTitle:  "客户端等不及响应主动断开连接",
+			Explanation: "Nginx 特有日志状态码：说明上游或后端还在努力生成推理结果，但用户点击了「停止生成」、关掉了网页，或调用方设置了较短的请求超时先自己断了，并非你服务器宕机。",
+			ActionTip:   "少量 499 属正常用户取消行为；若伴随耗时暴增大量出现，说明上游首字太慢导致客户等不及超时退出。",
+		},
+
+		// ===== 分类 2：HTTP 5xx 服务端与网关（8 条） =====
+		{
+			Term:        "500 Internal Server Error",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "服务端或上游内部发生未预期异常",
+			Explanation: "既可能是上游算力节点内部报错、吐出残缺非标准 JSON、空响应体导致网关解析崩溃，也可能是极端边界下内部服务异常。",
+			ActionTip:   "看报错里的 error_source 与 upstream_error_message：标注上游返回则重点排查该上游渠道或模型稳定性。",
+		},
+		{
+			Term:        "502 Bad Gateway",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "反代无法连通后端服务或上游返回无效包",
+			Explanation: "代理层拿不到后端或上游的正常响应：本地常见于 Sub2API 刚重启未就绪、端口不对或防火墙阻断；上游常见于对方站点宕机、TLS 握手断开或连接重置（connection reset）。",
+			ActionTip:   "先看监控台「DB/进程」与容器状态确认主站存活；主站正常时的 502 基本都是上游网络或对端服务波动。",
+		},
+		{
+			Term:        "503 Service Unavailable",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "暂无可用后端账号或服务暂不可用",
+			Explanation: "中转站最常见的运维报警之一：目标分组下当前没有任何处于可调度状态的健康账号——全部账号要么被停用、欠费、处于 429/529 冷却期，要么被倍率守护临停或并发占满。",
+			ActionTip:   "立刻查看「状态监控」或「异常与热态」，检查该分组下账号是否在冷却、欠费，并可在「自动调价」配后备渠道保供。",
+		},
+		{
+			Term:        "504 Gateway Timeout",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "反代等待上游响应超过超时限制",
+			Explanation: "Nginx 等反代已经把请求成功交给后端或上游，但对方一直没在 proxy_read_timeout 时间内回传首字节或下一个数据包，网关被迫掐断并返回 504。",
+			ActionTip:   "推理类长思考模型首字耗时较长，建议 Nginx 反代将 proxy_read_timeout 设为 300s~600s；并排查是否被 CC 打满等锁。",
+		},
+		{
+			Term:        "520 / 521 / 522 / 524 (Cloudflare)",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "Cloudflare CDN 回源异常或 100 秒超时",
+			Explanation: "使用 Cloudflare（小黄云代理）时的专属报错：520 源站返回畸形包；521 源站拒绝连接（端口未放行或进程挂了）；522 源站 TCP 握手超时；524 最常见——源站超过 CF 免费版 100 秒硬上限仍未返回首字。",
+			ActionTip:   "API 域名建议关闭 CF 小黄云走直连（DNS Only）或专线优化；开启 CF 时确保推理接口全部走 SSE 流式响应。",
+		},
+		{
+			Term:        "529 Overloaded",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "上游官方服务器算力过载拥堵",
+			Explanation: "Anthropic Claude 等官方系统高峰期专属状态码，表示官方机房当下算力爆满暂时拒接新推理。这不是你服务器被黑，也不是密码或 Key 配错。",
+			ActionTip:   "开启备用渠道并配合动态调度避让故障节点；短暂退避几秒重试通常即可自动恢复。",
+		},
+		{
+			Term:        "SSE Stream Interrupted / EOF",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "流式打字机输出中途意外断流",
+			Explanation: "字吐到一半突然停止或报 unexpected EOF：原因包括 Nginx 未关 proxy_buffering off 导致流式攒包超时、上游生成长代码超过单请求生存时长被强制掐断，或用户端代理断开。",
+			ActionTip:   "确认反代配置包含 proxy_buffering off 和 chunked_transfer_encoding on，并将长链路读取超时调至 300s 以上。",
+		},
+		{
+			Term:        "TLS / SSL Handshake & CORS",
+			Category:    "HTTP 5xx 服务端与网关",
+			PlainTitle:  "HTTPS 证书握手失败或浏览器跨域拦截",
+			Explanation: "桌面客户端常因代理中间人证书不信任、本机时间不准或网关 SSL 证书链不全报 TLS handshake error；网页聊天端直连 API 若未放行 OPTIONS 预检响应头，会报 CORS 跨域阻止。",
+			ActionTip:   "证书需配置 fullchain 完整链；支持浏览器直连的接口需在网关正确配置 Access-Control-Allow-* 响应头并放行 OPTIONS。",
+		},
+
+		// ===== 分类 3：AI 接口与计费错误（6 条） =====
+		{
+			Term:        "context_length_exceeded",
+			Category:    "AI 接口与计费错误",
+			PlainTitle:  "输入 Token 数超出模型最大上下文窗口",
+			Explanation: "把过长的历史聊天、整库代码、超大附件或过多图片一次性塞给模型，总 Token 数（输入+预留输出）超过了模型上限，上游直接拦截拒绝。",
+			ActionTip:   "提示用户开启新会话、精简附件，或切换到 200K/1M 大上下文模型及开启对话自动摘要压缩。",
+		},
+		{
+			Term:        "insufficient_quota / balance_not_enough",
+			Category:    "AI 接口与计费错误",
+			PlainTitle:  "客户余额不足或上游号池/官 Key 欠费",
+			Explanation: "需看错误归属：如果是本站用户额度用光（business_limited），需要用户充值；如果是上游渠道返回的 insufficient_quota，代表你的上家或官方账号余额耗尽或信用卡扣费失败。",
+			ActionTip:   "在「渠道管理」核查对应渠道余额和「今日成本」，及时充值或暂时禁用已耗尽账号以免连累分组成功率。",
+		},
+		{
+			Term:        "content_policy_violation / safety_filter",
+			Category:    "AI 接口与计费错误",
+			PlainTitle:  "提示词或生成图触发上游安全审查",
+			Explanation: "请求的文本、图片或模型输出命中了上游官方的安全内容红线，导致拒答、400 或 finish_reason=content_filter 截断。",
+			ActionTip:   "属上游官方策略拦截，通常不代表网关异常；提醒用户调整表述或改用策略更宽松的合规模型。",
+		},
+		{
+			Term:        "model_not_found / no_available_channel",
+			Category:    "AI 接口与计费错误",
+			PlainTitle:  "模型未挂载映射或分组无可用渠道",
+			Explanation: "调用了本分组下未配置模型的名称、上游临时下架了该模型，或对应低价渠道被手动停用/被「倍率守护」因倒挂暂停。",
+			ActionTip:   "检查账号凭据的 model_mapping 映射表是否完整，以及「倍率守护」和「自动调价」页面的分组状态。",
+		},
+		{
+			Term:        "oauth_token_expired / invalid_grant",
+			Category:    "AI 接口与计费错误",
+			PlainTitle:  "OAuth 账号授权凭证过期或被官方踢出",
+			Explanation: "用于反代的 Claude/Codex/Gemini 等 OAuth 号池账号 Refresh Token 过期、密钥轮换失效或官方风控掉线，导致刷新 Token 失败。",
+			ActionTip:   "在「号池管理」或对应号池面板排查 invalid_grant 账号，重新授权刷新凭证或切换新号补充。",
+		},
+		{
+			Term:        "per_unit / long_context / fast_tier",
+			Category:    "AI 接口与计费错误",
+			PlainTitle:  "按次生图、272K 长上下文与 Fast 极速计费",
+			Explanation: "并非所有模型都按固定单价扣费：生图/视频类按张/按分辨率固定计次（per_unit）；部分旗舰模型单次输入超 272K/200K 上下文或开启 Fast/Priority 通道时，官方计费本身会触发阶梯翻倍。",
+			ActionTip:   "在「渠道管理 → 上游倍率核验」里系统已自动剥离按次生图并兼容长上下文/Fast 容差，出现按次扣费请直接看分组明细。",
+		},
+
+		// ===== 分类 4：Sub2API 业务与调度（4 条） =====
+		{
+			Term:        "concurrency_queue_depth / db_conn_waiting",
+			Category:    "Sub2API 业务与调度",
+			PlainTitle:  "并发坑位排队与数据库等锁积压",
+			Explanation: "说明 Sub2API 当前并发槽位全部占满或 PostgreSQL 连接数吃紧，新请求卡在队列里等待释放，持续升高会引发大面积 504 网关超时。",
+			ActionTip:   "先查是否遭高频洪水攻击打满，再在「运行总览」查看是否因上游集体慢响应/429 拖垮了并发周转率。",
+		},
+		{
+			Term:        "account_cooldown / rate_guard_paused",
+			Category:    "Sub2API 业务与调度",
+			PlainTitle:  "账号健康冷却避让与倍率倒挂保护停用",
+			Explanation: "账号连续触发限流或异常时，调度系统会将其短暂放入冷却期避让；当「倍率守护」检测到上游悄悄涨价导致你售价低于采购成本（倒挂）时，也会主动暂停倒挂账号止损。",
+			ActionTip:   "可在「状态监控」查看冷却倒计时，或在「渠道管理 → 自动调价」开启缺号保供以自动平滑跟价与恢复。",
+		},
+		{
+			Term:        "group_deleted / model_not_allowed",
+			Category:    "Sub2API 业务与调度",
+			PlainTitle:  "访问已删除分组或未授权模型",
+			Explanation: "有客户端仍在使用你已下线的旧分组配置，或外部脚本在批量探测、尝试越权调用未向当前 Key 开放的高价模型。",
+			ActionTip:   "如果是老客户没改配置请通知替换；若检测到陌生 IP 短时间枚举大量未开模型名称，直接封禁。",
+		},
+		{
+			Term:        "payment_orders: FAILED / ORDER_RECOVERED",
+			Category:    "Sub2API 业务与调度",
+			PlainTitle:  "支付订单失败、掉单与轮询补单恢复",
+			Explanation: "FAILED 代表支付下单或收款回调彻底失败；ORDER_RECOVERED 表示异步回调未正常到达、靠后端主动查单追回入账。短时大量异常通常意味着支付网关网络故障、密钥误配或刷假单探路。",
+			ActionTip:   "核对支付插件回调域名与签名密钥，并在「安全防护 → 资金与支付异动」查看高频撤单与大额订单记录。",
+		},
+
+		// ===== 分类 5：安全防护与反代（4 条） =====
+		{
+			Term:        "invalid_api_key / api_key_disabled",
+			Category:    "安全防护与反代",
+			PlainTitle:  "无效密钥或已停用密钥的持续访问",
+			Explanation: "网关拦截了带着不存在 sk- Key 或已吊销 Key 的请求。零星几条属于用户配置错误或过期测试代码；短时间集中暴增则是自动脚本死循环或字典猜 Key。",
+			ActionTip:   "在「可疑攻击 IP 榜」确认来源 IP：若单 IP 短时爆发数百上千次，直接复制一键封禁命令到 Nginx。",
+		},
+		{
+			Term:        "auth.token.refresh / auth.login 401",
+			Category:    "安全防护与反代",
+			PlainTitle:  "后台与用户登录令牌高频爆破失败",
+			Explanation: "审计日志捕捉到的登录或刷新令牌 401 失败尝试。正常人输错密码最多两三次，而自动化撞库字典会每秒几十次持续尝试密码。",
+			ActionTip:   "确认 Nginx 已为认证路由开启 limit_req 限流，并对持续试错的攻击 IP 拉黑。",
+		},
+		{
+			Term:        "admin_balance (redeem_codes)",
+			Category:    "安全防护与反代",
+			PlainTitle:  "后台人工直调余额审计记录",
+			Explanation: "管理员在后台直接加扣用户额度的资金流水记录，不经过在线支付通道收银。若管理员凭据或签名密钥泄露，攻击者常利用此操作偷加巨额余额。",
+			ActionTip:   "定期抽检「资金与支付异动」中的 admin_balance 流水；发现非本人操作立即重置密码并更换 APP_SECRET。",
+		},
+		{
+			Term:        "Nginx 444 & limit_req",
+			Category:    "安全防护与反代",
+			PlainTitle:  "静默掐断恶意扫洞探针与接口限流",
+			Explanation: "444 是 Nginx 独有防御状态码——面对扫描 .env、.git、wp-login 等敏感路径的爬虫时，直接断掉 TCP 连接、一字节都不返回，最大限度节省带宽并降低暴露面。",
+			ActionTip:   "按仓库 docs/reverse-proxy.md 接入防护规则与认证限流配置，即可在网关最前线拦下绝大多数自动扫描器。",
+		},
+	}
+}
+
+func stableCooldownKey(fp string) uint {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(fp))
+	return uint(0x80000000) | uint(h.Sum32()&0x7fffffff)
+}
+
+func maskEmail(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	parts := strings.Split(s, "@")
+	if len(parts) != 2 {
+		return truncateRunes(s, 6) + "***"
+	}
+	local, domain := []rune(parts[0]), parts[1]
+	if len(local) <= 2 {
+		return string(local[:1]) + "***@" + domain
+	}
+	return string(local[:2]) + "***" + string(local[len(local)-1:]) + "@" + domain
+}
+
+func normalizeRegistrationPrefix(local string) string {
+	// 去除末尾纯数字和常见分隔符 (+别名按基础名算)，用于捕捉 bot001/bot002 批号
+	if idx := strings.IndexByte(local, '+'); idx > 0 {
+		local = local[:idx]
+	}
+	runes := []rune(strings.TrimSpace(local))
+	end := len(runes)
+	for end > 0 && (unicode.IsDigit(runes[end-1]) || runes[end-1] == '_' || runes[end-1] == '-' || runes[end-1] == '.') {
+		end--
+	}
+	return string(runes[:end])
+}
+
+func isCommonMailProvider(domain string) bool {
+	switch domain {
+	case "gmail.com", "qq.com", "163.com", "126.com", "outlook.com", "hotmail.com", "icloud.com", "foxmail.com", "yahoo.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func explainAuditAction(action string) string {
+	switch action {
+	case "keys.delete":
+		return "删除用户 API Key"
+	case "admin.accounts.update":
+		return "管理员修改账号池配置"
+	case "admin.accounts.bulk_update.create":
+		return "管理员批量修改账号配置"
+	case "admin.accounts.delete":
+		return "管理员删除上游账号"
+	case "admin.users.update":
+		return "管理员修改用户资料/额度"
+	case "admin.settings.update":
+		return "管理员修改系统核心配置"
+	default:
+		return action
+	}
+}
+
+func buildIPPlainHint(item *SuspiciousIPItem) string {
+	if item.OPSBlocked {
+		return "此 IP 已因爆破后台密码被 OPS 自动 429 封锁，请配合 Nginx 彻底拉黑。"
+	}
+	if item.RejectHits >= 300 || item.InvalidKeyHits >= 100 {
+		return "大量无效/禁用 Key 或拒绝请求撞击网关，极大概率为脚本扫库或客户脚本死循环。"
+	}
+	if item.Auth401Hits >= 30 {
+		return "多次登录或刷新 Token 返回 401，建议重点盯防字典爆破账号密码。"
+	}
+	return "存在异常请求或高频订单操作特征，建议结合近期日志核实。"
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
+func limitStrings(in []string, max int) []string {
+	if len(in) <= max {
+		return in
+	}
+	return in[:max]
+}
+
+func boolCheckStatus(ok bool, t, f string) string {
+	if ok {
+		return t
+	}
+	return f
+}
+
+func boolCheckSummary(ok bool, t, f string) string {
+	if ok {
+		return t
+	}
+	return f
+}
+
+func countCheckStatus(critical, high int) string {
+	if critical > 0 {
+		return "fail"
+	}
+	if high > 0 {
+		return "warn"
+	}
+	return "pass"
+}

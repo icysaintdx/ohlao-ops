@@ -1,0 +1,81 @@
+# OHLao Ops 配置文件示例（所有敏感项也可全部通过环境变量传入，无需明文写入此文件）
+app:
+  title: "OHLao Ops"
+  notificationPrefix: "OHLao Ops"
+  repoURL: "https://github.com/margetrp-hub/ohlao-ops"
+  latestReleaseURL: "https://api.github.com/repos/margetrp-hub/ohlao-ops/releases/latest"
+
+server:
+  port: 8418
+  mode: release
+  baseURL: "http://localhost:8418"
+  # 留空时默认信任回环与 RFC1918/ULA 内网反代段；生产可按反代 IP 显式收紧
+  trustedProxies: []
+
+database:
+  driver: postgres # 支持 postgres（生产推荐）或 sqlite（轻量单文件试用）
+  host: postgres
+  port: 5432
+  user: ops
+  name: ohlao_ops
+  sslMode: disable
+  maxOpenConns: 20
+  maxIdleConns: 5
+
+accounting:
+  # 内部测试或自用账号邮箱（不计入对外营业流水，亦可由环境变量 OHLAO_INTERNAL_USER_EMAILS 传入）
+  internalUserEmails: []
+  # 中转 1 刀换算人民币默认口径（可按渠道单独覆盖，留空默认 1 刀 = 1 RMB）
+  defaultQuotaCNYRate: 1.0
+  localQuotaCNYRate: 1.0
+  officialUSDCNYRate: 7.25
+
+auth:
+  enabled: true
+  username: admin
+  sessionTTLHours: 168
+
+scheduler:
+  balanceCron: "37 */15 * * * *"
+  rateCron: "13 */5 * * * *"
+  rateGuardCron: "45 */1 * * * *"
+  dailyAccountingCron: "0 1 0 * * *"
+  dailyReconcileCron: "0 1 3 * * *"
+  concurrency: 4
+  adaptive:
+    enabled: true
+    mode: observe # observe（仅演练观测）| priority（自动调权）| full（调权+临停）
+    preset: balanced
+    priorityProfile: profit
+  retention:
+    monitorLogsDays: 14
+    balanceSnapshotsDays: 30
+    notificationLogsDays: 30
+    announcementsDays: 30
+    usageRecordsCleanupCron: "0 25 4 * * *"
+    usageRecordsDays: 7
+  cpuGuard:
+    enabled: true
+    intervalSeconds: 60
+    cpuThreshold: 85
+    loadThreshold: 3.2
+    cooldownSeconds: 300
+    retentionDays: 7
+
+notifications:
+  batchRateChanges: true
+  minChangePct: 0
+  balanceLowEnabled: true
+  balanceLowCooldownMinutes: 60
+  rateMarginInversionCooldownMinutes: 60
+  sendMaxAttempts: 3
+
+proxy:
+  enabled: false
+
+backup:
+  enabled: false
+
+log:
+  level: info
+  format: text

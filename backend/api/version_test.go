@@ -1,0 +1,326 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/auth"
+	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/global"
+	"github.com/bejix/upstream-ops/backend/runtimeconfig"
+	"github.com/gin-gonic/gin"
+)
+
+func TestIsVersionNewer(t *testing.T) {
+	tests := []struct {
+		latest  string
+		current string
+		want    bool
+	}{
+		{latest: "0.2.1", current: "0.2.0", want: true},
+		{latest: "v0.2.1", current: "0.2.0", want: true},
+		{latest: "0.2.0", current: "v0.2.0", want: false},
+		{latest: "0.1.9", current: "0.2.0", want: false},
+	}
+	for _, tt := range tests {
+		if got := isVersionNewer(tt.latest, tt.current); got != tt.want {
+			t.Fatalf("isVersionNewer(%q, %q) = %v, want %v", tt.latest, tt.current, got, tt.want)
+		}
+	}
+}
+
+func TestVersionEndpointReportsUpdate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	withGitHubReleaseServer(t, http.StatusOK, `{"tag_name":"v999.0.0","html_url":"https://github.com/Regert888/ohlao-ops/releases/tag/v999.0.0"}`)
+	resp := requestVersion(t)
+
+	if !resp.UpdateAvailable {
+		t.Fatalf("update_available = false, want true")
+	}
+	if resp.LatestVersion != "v999.0.0" {
+		t.Fatalf("latest_version = %q, want v999.0.0", resp.LatestVersion)
+	}
+	if resp.ReleaseURL == "" {
+		t.Fatalf("release_url is empty")
+	}
+}
+
+func TestVersionEndpointReportsNoUpdate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	withGitHubReleaseServer(t, http.StatusOK, `{"tag_name":"`+global.VERSION+`","html_url":"https://github.com/Regert888/ohlao-ops/releases/tag/v`+global.VERSION+`"}`)
+	resp := requestVersion(t)
+
+	if resp.UpdateAvailable {
+		t.Fatalf("update_available = true, want false")
+	}
+	if resp.LatestVersion != global.VERSION {
+		t.Fatalf("latest_version = %q, want %s", resp.LatestVersion, global.VERSION)
+	}
+}
+
+func TestVersionEndpointKeepsResponseOnGitHubError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	withGitHubReleaseServer(t, http.StatusInternalServerError, `{"message":"error"}`)
+	resp := requestVersion(t)
+
+	if resp.UpdateAvailable {
+		t.Fatalf("update_available = true, want false")
+	}
+	if strings.TrimSpace(resp.UpdateError) == "" {
+		t.Fatalf("update_error is empty")
+	}
+	if resp.Version != global.VERSION {
+		t.Fatalf("version = %q, want %s", resp.Version, global.VERSION)
+	}
+}
+
+func TestVersionEndpointExplainsPrivateRepoToken(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	withGitHubReleaseServer(t, http.StatusNotFound, `{"message":"not found"}`)
+	resp := requestVersion(t)
+
+	if !strings.Contains(resp.UpdateError, githubTokenEnv) {
+		t.Fatalf("update_error = %q, want token hint", resp.UpdateError)
+	}
+}
+
+func withGitHubReleaseServer(t *testing.T, status int, body string) {
+	t.Helper()
+	resetVersionCache()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+
+	oldURL := githubLatestReleaseURL
+	oldClient := githubReleaseClient
+	githubLatestReleaseURL = srv.URL
+	githubReleaseClient = srv.Client()
+	t.Cleanup(func() {
+		githubLatestReleaseURL = oldURL
+		githubReleaseClient = oldClient
+	})
+}
+
+func requestVersion(t *testing.T) versionResponse {
+	t.Helper()
+	r := gin.New()
+	registerVersion(r.Group("/api"), &Deps{})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resp versionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return resp
+}
+
+func TestVersionEndpointCachesAndProtectsForce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetVersionCache()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tag_name":"v999.0.` + string(rune('0'+n)) + `","html_url":"https://github.com/margetrp-hub/ohlao-ops/releases"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	oldURL := githubLatestReleaseURL
+	oldClient := githubReleaseClient
+	githubLatestReleaseURL = srv.URL
+	githubReleaseClient = srv.Client()
+	t.Cleanup(func() {
+		githubLatestReleaseURL = oldURL
+		githubReleaseClient = oldClient
+		resetVersionCache()
+	})
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := &config.Config{Auth: config.AuthConfig{Enabled: true, Username: "admin", Password: "secret", SessionTTLHours: 1}}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	authSvc, err := auth.New("admin", "secret", "unit-secret", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := runtimeconfig.New(cfgPath, "unit-secret", nil, nil, nil, nil, authSvc, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil)
+
+	r := gin.New()
+	registerVersion(r.Group("/api"), &Deps{Runtime: mgr})
+
+	// 1. Initial call warms cache.
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/version", nil))
+	if rec1.Code != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("first call code=%d hits=%d", rec1.Code, hits.Load())
+	}
+
+	// 2. Anonymous ?force=1 must still hit cache.
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/version?force=1", nil))
+	if rec2.Code != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("anonymous force bypassed cache: hits=%d", hits.Load())
+	}
+
+	// 3. Authenticated admin ?force=1 bypasses cache.
+	tok, _, err := authSvc.Login("admin", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req3 := httptest.NewRequest(http.MethodGet, "/api/version?force=1", nil)
+	req3.Header.Set("Authorization", "Bearer "+tok)
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("authenticated force did not refresh: code=%d hits=%d", rec3.Code, hits.Load())
+	}
+}
+
+func TestVersionEndpointSingleflightCoalescesConcurrentRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetVersionCache()
+
+	var hits atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tag_name":"v999.1.0","html_url":"https://github.com/margetrp-hub/ohlao-ops/releases/tag/v999.1.0"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	oldURL := githubLatestReleaseURL
+	oldClient := githubReleaseClient
+	githubLatestReleaseURL = srv.URL
+	githubReleaseClient = srv.Client()
+	t.Cleanup(func() {
+		githubLatestReleaseURL = oldURL
+		githubReleaseClient = oldClient
+		resetVersionCache()
+	})
+
+	r := gin.New()
+	registerVersion(r.Group("/api"), &Deps{})
+
+	const callers = 6
+	var wg sync.WaitGroup
+	results := make([]versionResponse, callers)
+	codes := make([]int, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/version", nil))
+			codes[idx] = rec.Code
+			_ = json.Unmarshal(rec.Body.Bytes(), &results[idx])
+		}(i)
+	}
+
+	<-entered
+	// Give other callers a brief moment to join the in-flight request.
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1 via singleflight", got)
+	}
+	for i := 0; i < callers; i++ {
+		if codes[i] != http.StatusOK || results[i].LatestVersion != "v999.1.0" {
+			t.Fatalf("caller %d got code=%d resp=%+v", i, codes[i], results[i])
+		}
+	}
+}
+
+func TestVersionEndpointSingleflightLeaderCancelDoesNotPoisonWaitersOrCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetVersionCache()
+
+	var hits atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tag_name":"v999.2.0","html_url":"https://github.com/margetrp-hub/ohlao-ops/releases/tag/v999.2.0"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	oldURL := githubLatestReleaseURL
+	oldClient := githubReleaseClient
+	githubLatestReleaseURL = srv.URL
+	githubReleaseClient = srv.Client()
+	t.Cleanup(func() {
+		githubLatestReleaseURL = oldURL
+		githubReleaseClient = oldClient
+		resetVersionCache()
+	})
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan versionResponse, 1)
+	go func() {
+		leaderDone <- buildVersionResponse(leaderCtx, &Deps{}, false)
+	}()
+
+	<-entered
+
+	waiterDone := make(chan versionResponse, 1)
+	go func() {
+		waiterDone <- buildVersionResponse(context.Background(), &Deps{}, false)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancelLeader()
+	leaderResp := <-leaderDone
+	if leaderResp.UpdateError == "" {
+		t.Fatalf("expected canceled leader error, got %+v", leaderResp)
+	}
+
+	close(release)
+	waiterResp := <-waiterDone
+	if waiterResp.UpdateError != "" || waiterResp.LatestVersion != "v999.2.0" {
+		t.Fatalf("waiter was poisoned by canceled leader: %+v", waiterResp)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits = %d, want 1", hits.Load())
+	}
+
+	cachedResp := buildVersionResponse(context.Background(), &Deps{}, false)
+	if cachedResp.UpdateError != "" || cachedResp.LatestVersion != "v999.2.0" {
+		t.Fatalf("cached response poisoned: %+v", cachedResp)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected cache hit with hits=1, got %d", hits.Load())
+	}
+}

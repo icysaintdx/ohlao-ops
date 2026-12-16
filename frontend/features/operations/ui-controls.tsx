@@ -1,0 +1,170 @@
+"use client"
+
+import { useState } from "react"
+import { RefreshCw, type LucideIcon } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { TargetCountdown } from "@/components/ui/countdown-timer"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { useAutoRefreshInterval } from "@/lib/use-auto-refresh-interval"
+import { useManualRefresh } from "@/lib/use-manual-refresh"
+import { cn } from "@/lib/utils"
+import {
+  PANEL_REFRESH_INTERVALS,
+  type PanelRefreshIntervalKey,
+} from "@/features/operations/shared"
+
+export function BusinessFinanceMetric({
+  label,
+  value,
+  hint,
+  tone = "muted",
+}: {
+  label: string
+  value: string
+  hint?: string
+  tone?: "muted" | "brand" | "success" | "warning" | "danger"
+}) {
+  const toneClass = {
+    muted: "text-foreground",
+    brand: "text-brand",
+    success: "text-success",
+    warning: "text-warning",
+    danger: "text-danger",
+  }[tone]
+  const compactValue = value.length >= 10
+  return (
+    <div className="min-w-0 rounded-lg border border-border/60 bg-card/85 px-3 py-2.5 shadow-sm shadow-black/5 dark:bg-muted/20">
+      <p className="truncate text-[0.75rem] text-muted-foreground">{label}</p>
+      <p
+        className={cn(
+          "mt-1 whitespace-nowrap font-mono font-semibold leading-5 tabular-nums tracking-tight",
+          compactValue ? "text-xs" : "text-sm",
+          toneClass,
+        )}
+        title={value}
+      >
+        {value}
+      </p>
+      {hint ? <p className="mt-1 truncate text-[0.75rem] text-muted-foreground" title={hint}>{hint}</p> : null}
+    </div>
+  )
+}
+
+export function usePanelAutoRefresh(
+  onRefresh: () => void | Promise<unknown>,
+  defaultKey: PanelRefreshIntervalKey,
+  options?: { loading?: boolean; successMessage?: string },
+) {
+  const [intervalKey, setIntervalKey] = useState<PanelRefreshIntervalKey>(defaultKey)
+  const interval = PANEL_REFRESH_INTERVALS.find((item) => item.key === intervalKey) ?? PANEL_REFRESH_INTERVALS[0]
+  const { refreshing, triggerRefresh } = useManualRefresh({
+    onRefresh,
+    loading: options?.loading,
+    successMessage: options?.successMessage,
+    toastOnSuccess: Boolean(options?.successMessage),
+  })
+  const { nextRefreshAt, resetTimer } = useAutoRefreshInterval({
+    intervalMs: interval.ms,
+    onTick: onRefresh,
+  })
+
+  function runRefresh() {
+    resetTimer()
+    return triggerRefresh()
+  }
+
+  return {
+    intervalKey,
+    setIntervalKey,
+    nextRefreshAt,
+    refreshing,
+    runRefresh,
+  }
+}
+
+export function PanelRefreshControl({
+  label,
+  loading,
+  control,
+  manualOnly = false,
+}: {
+  label: string
+  loading: boolean
+  control: ReturnType<typeof usePanelAutoRefresh>
+  manualOnly?: boolean
+}) {
+  const refreshing = loading || control.refreshing
+  return (
+    <div className={cn("flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-background p-1 transition-colors", refreshing ? "border-brand/40 bg-brand/5" : "")}>
+      <Button variant="outline" size="sm" className="h-7 min-w-[76px] justify-center gap-1.5 px-2 text-xs" onClick={() => void control.runRefresh()} disabled={refreshing} aria-busy={refreshing}>
+        <RefreshCw className={cn("size-3.5", refreshing ? "animate-spin" : "")} />
+        {refreshing ? "刷新中" : label}
+      </Button>
+      {!manualOnly ? <Select value={control.intervalKey} onValueChange={(value) => control.setIntervalKey(value as PanelRefreshIntervalKey)}>
+        <SelectTrigger size="sm" className="h-7 w-[84px] border-0 bg-muted/40 px-2 text-xs shadow-none">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent align="end">
+          {PANEL_REFRESH_INTERVALS.map((item) => (
+            <SelectItem key={item.key} value={item.key}>
+              {item.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select> : null}
+      {!manualOnly && control.nextRefreshAt != null ? (
+        <TargetCountdown
+          targetMs={control.nextRefreshAt}
+          className="min-w-8 px-1 text-[0.75rem] tabular-nums text-muted-foreground"
+        />
+      ) : null}
+    </div>
+  )
+}
+
+export function Segmented({
+  value,
+  items,
+  onChange,
+}: {
+  value: string
+  items: Array<{ value: string; label: string; icon?: LucideIcon }>
+  onChange: (value: string) => void
+}) {
+  return (
+    <div className="flex rounded-lg border border-border bg-muted/30 p-1">
+      {items.map((item) => {
+        const Icon = item.icon
+        const active = value === item.value
+        return (
+          <Button
+            key={item.value}
+            type="button"
+            size="sm"
+            variant={active ? "default" : "ghost"}
+            className="h-7 gap-1.5 px-2 text-xs"
+            onClick={() => onChange(item.value)}
+          >
+            {Icon ? <Icon className="size-3.5" /> : null}
+            {item.label}
+          </Button>
+        )
+      })}
+    </div>
+  )
+}
+
+export function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-md border border-border/50 bg-muted/30 px-2.5 py-2 dark:bg-muted/20">
+      <p className="text-[0.75rem] text-muted-foreground">{label}</p>
+      <p className="mt-1 truncate font-mono text-xs font-semibold">{value}</p>
+    </div>
+  )
+}

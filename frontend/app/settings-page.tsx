@@ -1,0 +1,849 @@
+import { Suspense, lazy, useEffect, useRef, useState } from "react"
+import { useSearchParams } from "react-router-dom"
+import { toast } from "sonner"
+import { CheckCircle2, CircleAlert, MonitorCog, RotateCcw } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { useConfirm } from "@/components/ui/confirm-dialog"
+import { PageHeader } from "@/components/ui/page-header"
+import { ErrorAlert, PageLoading } from "@/components/ui/state-feedback"
+import { apiFetch, getToken } from "@/lib/api"
+import { withAppBase } from "@/lib/base-path"
+import {
+  useAccountingSourceStatus,
+  useAppVersion,
+  useCaptchaConfigs,
+  useDashboardSummary,
+  useNotificationChannels,
+  useNotificationLogs,
+  useSystemBackupStatus,
+  useSystemConfig,
+} from "@/lib/queries"
+import { useTriggerRefresh } from "@/lib/refresh-context"
+import { useManualRefresh } from "@/lib/use-manual-refresh"
+import { cn } from "@/lib/utils"
+import type {
+  AppVersion,
+  ApplyConfigResult,
+  CaptchaConfig,
+  NotificationChannel,
+  SchedulerPriorityPreset,
+  SystemBackupCreateResult,
+  SystemBackupFile,
+  SystemConfig,
+  SystemNotificationsConfig,
+} from "@/lib/api-types"
+import {
+  countRoutedEventGroups,
+  DEFAULT_PRIORITY_PRESETS,
+  formatCaptchaBalanceSummary,
+  priorityPresetRows,
+  scopeSnapshot,
+  SYSTEM_SETTING_SCOPES,
+  validateSystemConfig,
+  type AdaptiveNumberKey,
+  type ProxyTestResult,
+  type SystemSettingScope,
+} from "@/features/settings/shared"
+import { SystemSettingsScopeTabs } from "@/features/settings/primitives"
+import { SettingsNotificationsTab } from "@/features/settings/notifications-tab"
+import { SettingsCaptchaTab } from "@/features/settings/captcha-tab"
+import { SettingsSchedulerSection } from "@/features/settings/scheduler-adaptive-section"
+import { SettingsBackupProxySections } from "@/features/settings/backup-proxy-sections"
+import {
+  SettingsAuthSection,
+  SettingsBasicOverviewSections,
+  SettingsNotifyPolicySection,
+} from "@/features/settings/system-sections"
+
+const CaptchaFormDialog = lazy(() =>
+  import("@/components/monitor/captcha-form-dialog").then((m) => ({
+    default: m.CaptchaFormDialog,
+  })),
+)
+const NotificationFormDialog = lazy(() =>
+  import("@/components/monitor/notification-form-dialog").then((m) => ({
+    default: m.NotificationFormDialog,
+  })),
+)
+const ProxyPoolsEmbeddedView = lazy(() => import("@/app/proxy-pools-page"))
+
+type SettingsTopTab = "system" | "notifications" | "captcha" | "proxy-pools"
+
+export default function SettingsPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawTabParam = searchParams.get("tab")
+  const requestedTab: SettingsTopTab =
+    rawTabParam === "notifications"
+      ? "notifications"
+      : rawTabParam === "captcha"
+        ? "captcha"
+        : rawTabParam === "proxy-pools"
+          ? "proxy-pools"
+          : "system"
+  const requestedNotificationScope = searchParams.get("scope") === "delivery" ? "delivery" : "routes"
+  const [activeTab, setActiveTab] = useState<SettingsTopTab>(requestedTab)
+  const query = useSystemConfig()
+  const authEnvironment = query.data?.auth_environment ?? {}
+  const notifications = useNotificationChannels()
+  const captchas = useCaptchaConfigs(activeTab !== "notifications")
+  const summary = useDashboardSummary(activeTab === "system")
+  const notificationLogs = useNotificationLogs(1, 10, activeTab !== "captcha")
+  const appVersion = useAppVersion()
+  const accountingSource = useAccountingSourceStatus()
+  const backupStatus = useSystemBackupStatus(activeTab === "system")
+  const refreshGlobal = useTriggerRefresh()
+  const { confirm, dialog: confirmDialog } = useConfirm()
+  const [form, setForm] = useState<SystemConfig | null>(null)
+  const [initialForm, setInitialForm] = useState<SystemConfig | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [applying, setApplying] = useState(false)
+  const [configSavedPendingApply, setConfigSavedPendingApply] = useState(false)
+  const [testingProxy, setTestingProxy] = useState(false)
+  const [checkingVersion, setCheckingVersion] = useState(false)
+  const [creatingBackup, setCreatingBackup] = useState(false)
+  const [downloadingBackup, setDownloadingBackup] = useState<string | null>(null)
+  const [editingNotification, setEditingNotification] = useState<NotificationChannel | null>(null)
+  const [notificationOpen, setNotificationOpen] = useState(false)
+  const [notificationDialogMounted, setNotificationDialogMounted] = useState(false)
+  const [editingCaptcha, setEditingCaptcha] = useState<CaptchaConfig | null>(null)
+  const [captchaOpen, setCaptchaOpen] = useState(false)
+  const [captchaDialogMounted, setCaptchaDialogMounted] = useState(false)
+  const [busyNotificationID, setBusyNotificationID] = useState<number | null>(null)
+  const [busyCaptchaID, setBusyCaptchaID] = useState<number | null>(null)
+  const [systemScope, setSystemScope] = useState<SystemSettingScope>("basic")
+  const [notificationScope, setNotificationScope] = useState(requestedNotificationScope)
+  const [notificationDialogMode, setNotificationDialogMode] = useState<"delivery" | "subscriptions">("delivery")
+  const [versionInfo, setVersionInfo] = useState<AppVersion | null>(null)
+
+  useEffect(() => {
+    if (query.data?.config) {
+      setForm(query.data.config)
+      setInitialForm(query.data.config)
+    }
+  }, [query.data])
+
+  useEffect(() => {
+    if (appVersion.data) {
+      setVersionInfo(appVersion.data)
+    }
+  }, [appVersion.data])
+
+  useEffect(() => {
+    setActiveTab(requestedTab)
+    if (requestedTab === "notifications") {
+      setNotificationScope(requestedNotificationScope)
+    }
+  }, [requestedNotificationScope, requestedTab])
+
+  useEffect(() => {
+    if (notificationOpen) setNotificationDialogMounted(true)
+  }, [notificationOpen])
+
+  useEffect(() => {
+    if (captchaOpen) setCaptchaDialogMounted(true)
+  }, [captchaOpen])
+
+  const { refreshing: manualRefreshing, triggerRefresh } = useManualRefresh({
+    onRefresh: async () => {
+      const tasks: Promise<unknown>[] = [
+        query.refetch(),
+        notifications.refetch(),
+        accountingSource.refetch(),
+      ]
+      if (activeTab !== "notifications") tasks.push(captchas.refetch())
+      if (activeTab !== "captcha") tasks.push(notificationLogs.refetch())
+      if (activeTab === "system") tasks.push(backupStatus.refetch())
+      await Promise.all(tasks)
+    },
+    successMessage: "配置状态已刷新",
+  })
+
+  function changeSettingsTab(value: string) {
+    const nextTab: SettingsTopTab =
+      value === "notifications"
+        ? "notifications"
+        : value === "captcha"
+          ? "captcha"
+          : value === "proxy-pools"
+            ? "proxy-pools"
+            : "system"
+    setActiveTab(nextTab)
+    if (nextTab === "notifications") {
+      setSearchParams({ tab: "notifications", scope: notificationScope })
+    } else if (nextTab === "captcha") {
+      setSearchParams({ tab: "captcha" })
+    } else if (nextTab === "proxy-pools") {
+      setSearchParams({ tab: "proxy-pools" })
+    } else {
+      setSearchParams({})
+    }
+  }
+
+  function changeNotificationScope(value: string) {
+    const nextScope = value === "delivery" ? "delivery" : "routes"
+    setNotificationScope(nextScope)
+    setSearchParams({ tab: "notifications", scope: nextScope })
+  }
+
+  const saveShortcutRef = useRef<{
+    activeTab: SettingsTopTab
+    isDirty: boolean
+    saving: boolean
+    applying: boolean
+    onSave: () => Promise<void>
+  }>({
+    activeTab: "system",
+    isDirty: false,
+    saving: false,
+    applying: false,
+    onSave: async () => {},
+  })
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+      if (event.key.toLowerCase() !== "s") return
+      const cur = saveShortcutRef.current
+      if (cur.activeTab !== "system") return
+      event.preventDefault()
+      if (cur.saving || cur.applying) return
+      if (!cur.isDirty) {
+        toast.info("当前配置已是最新，无需保存")
+        return
+      }
+      void cur.onSave()
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [])
+
+  if (query.loading && !form) {
+    return <PageLoading />
+  }
+
+  if (query.error && !form) {
+    return <ErrorAlert message={query.error} onRetry={() => void triggerRefresh()} retrying={manualRefreshing} />
+  }
+
+  if (!form) return null
+
+  const recentLogs = notificationLogs.data?.items ?? []
+  const visibleNotifications = (notifications.data ?? []).filter((channel) => channel.type !== "serverchan3")
+  const lastSent = recentLogs[0]?.sent_at ?? null
+  const recentFailed = recentLogs.filter((item) => !item.success).length
+  const enabledNotificationCount = visibleNotifications.filter((channel) => channel.enabled).length
+  const routedEventCount = countRoutedEventGroups(visibleNotifications)
+  const backupInfo = backupStatus.data
+  const activeScope = SYSTEM_SETTING_SCOPES.find((item) => item.value === systemScope)
+  const isDirty = initialForm ? JSON.stringify(form) !== JSON.stringify(initialForm) : false
+  const dirtyScopes: Partial<Record<SystemSettingScope, boolean>> = {}
+  if (initialForm) {
+    for (const item of SYSTEM_SETTING_SCOPES) {
+      dirtyScopes[item.value] =
+        JSON.stringify(scopeSnapshot(form, item.value)) !==
+        JSON.stringify(scopeSnapshot(initialForm, item.value))
+    }
+  }
+  const isCurrentScopeDirty = Boolean(dirtyScopes[systemScope])
+
+  async function handleDeleteNotification(channel: NotificationChannel) {
+    const ok = await confirm({
+      title: `删除通知渠道 ${channel.name}？`,
+      description: "删除后该渠道将不再接收系统通知。",
+      confirmLabel: "删除",
+      destructive: true,
+    })
+    if (!ok) return
+    setBusyNotificationID(channel.id)
+    try {
+      await apiFetch(`/notifications/channels/${channel.id}`, {
+        method: "DELETE",
+      })
+      toast.success(`已删除 ${channel.name}`)
+      refreshGlobal()
+      void notifications.refetch()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除失败")
+    } finally {
+      setBusyNotificationID(null)
+    }
+  }
+
+  async function handleTestNotification(channel: NotificationChannel) {
+    setBusyNotificationID(channel.id)
+    try {
+      const res = await apiFetch<{ ok: boolean; error?: string }>(
+        `/notifications/channels/${channel.id}/test`,
+        {
+          method: "POST",
+        },
+      )
+      if (res.ok) {
+        toast.success(`已发送测试消息到 ${channel.name}`)
+      } else {
+        toast.error(res.error ?? "测试失败")
+      }
+      void notificationLogs.refetch()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "测试失败")
+      void notificationLogs.refetch()
+    } finally {
+      setBusyNotificationID(null)
+    }
+  }
+
+  async function handleDeleteCaptcha(item: CaptchaConfig) {
+    const ok = await confirm({
+      title: `删除验证码服务 ${item.name}？`,
+      description: "删除后引用此服务的渠道需要重新指定验证码服务。",
+      confirmLabel: "删除",
+      destructive: true,
+    })
+    if (!ok) return
+    setBusyCaptchaID(item.id)
+    try {
+      await apiFetch(`/captcha-configs/${item.id}`, { method: "DELETE" })
+      toast.success(`已删除 ${item.name}`)
+      refreshGlobal()
+      void captchas.refetch()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除失败")
+    } finally {
+      setBusyCaptchaID(null)
+    }
+  }
+
+  async function handleRefreshCaptchaBalance(item: CaptchaConfig) {
+    setBusyCaptchaID(item.id)
+    try {
+      await apiFetch(`/captcha-configs/${item.id}/refresh-balance`, {
+        method: "POST",
+      })
+      toast.success(`已更新 ${item.name} 剩余额度`)
+      void captchas.refetch()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新失败")
+      void captchas.refetch()
+    } finally {
+      setBusyCaptchaID(null)
+    }
+  }
+
+  async function handleSave() {
+    const validationErrors = validateSystemConfig(form)
+    if (validationErrors.length > 0) {
+      toast.error("配置未保存", {
+        description: validationErrors.slice(0, 3).join("；"),
+      })
+      return
+    }
+    setSaving(true)
+    try {
+      await apiFetch("/settings/config", {
+        method: "PUT",
+        body: JSON.stringify(form),
+      })
+      const savedSnapshot = JSON.parse(JSON.stringify(form)) as SystemConfig
+      setInitialForm(savedSnapshot)
+      setConfigSavedPendingApply(true)
+      toast.success("已写入配置文件，请点击「应用生效」使其生效")
+      void query.refetch()
+      refreshGlobal()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "保存失败")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function resetCurrentScope() {
+    if (!initialForm) return
+    setForm((prev) => {
+      if (!prev) return prev
+      switch (systemScope) {
+        case "basic":
+          return { ...prev, app: initialForm.app }
+        case "auth":
+          return { ...prev, auth: initialForm.auth }
+        case "scheduler":
+          return { ...prev, scheduler: initialForm.scheduler }
+        case "notify-policy":
+          return { ...prev, notifications: initialForm.notifications }
+        case "upstream":
+          return { ...prev, upstream: initialForm.upstream, accounting: initialForm.accounting }
+        case "proxy":
+          return { ...prev, proxy: initialForm.proxy }
+        case "backup":
+          return { ...prev, backup: initialForm.backup }
+        default:
+          return prev
+      }
+    })
+    toast.success(`已撤销“${activeScope?.label ?? "当前"}”未保存修改`)
+  }
+
+  function updatePriorityPreset(index: number, patch: Partial<SchedulerPriorityPreset>) {
+    setForm((prev) => {
+      if (!prev) return prev
+      const priorityPresets = priorityPresetRows(prev.scheduler.priorityPresets).map((item, idx) =>
+        idx === index ? { ...item, ...patch } : item,
+      )
+      return {
+        ...prev,
+        scheduler: {
+          ...prev.scheduler,
+          priorityPresets,
+        },
+      }
+    })
+  }
+
+  function addPriorityPreset() {
+    setForm((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        scheduler: {
+          ...prev.scheduler,
+          priorityPresets: [
+            ...priorityPresetRows(prev.scheduler.priorityPresets),
+            { label: "新档位", priority: 100 },
+          ],
+        },
+      }
+    })
+  }
+
+  function removePriorityPreset(index: number) {
+    setForm((prev) => {
+      if (!prev) return prev
+      const priorityPresets = priorityPresetRows(prev.scheduler.priorityPresets).filter((_, idx) => idx !== index)
+      return {
+        ...prev,
+        scheduler: {
+          ...prev.scheduler,
+          priorityPresets: priorityPresets.length > 0 ? priorityPresets : DEFAULT_PRIORITY_PRESETS,
+        },
+      }
+    })
+  }
+
+  function resetPriorityPresets() {
+    setForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            scheduler: {
+              ...prev.scheduler,
+              priorityPresets: DEFAULT_PRIORITY_PRESETS,
+            },
+          }
+        : prev,
+    )
+  }
+
+  function updateCPUGuard(patch: Partial<SystemConfig["scheduler"]["cpuGuard"]>) {
+    setForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            scheduler: {
+              ...prev.scheduler,
+              cpuGuard: { ...prev.scheduler.cpuGuard, ...patch },
+            },
+          }
+        : prev,
+    )
+  }
+
+  function updateNotifications(patch: Partial<SystemNotificationsConfig>) {
+    setForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            notifications: { ...prev.notifications, ...patch },
+          }
+        : prev,
+    )
+  }
+
+  function updateAdaptiveNumber(key: AdaptiveNumberKey, value: number) {
+    setForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            scheduler: {
+              ...prev.scheduler,
+              adaptive: { ...prev.scheduler.adaptive, [key]: value },
+            },
+          }
+        : prev,
+    )
+  }
+
+  async function handleApply() {
+    setApplying(true)
+    try {
+      const result = await apiFetch<ApplyConfigResult>("/settings/apply", {
+        method: "POST",
+      })
+      toast.success(result.message)
+      setConfigSavedPendingApply(false)
+      void query.refetch()
+      refreshGlobal()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "应用失败")
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  async function handleTestProxy() {
+    setTestingProxy(true)
+    try {
+      const result = await apiFetch<ProxyTestResult>("/settings/proxy/test", {
+        method: "POST",
+        body: JSON.stringify(form?.proxy ?? {}),
+      })
+      if (result.ok) {
+        toast.success(
+          `代理可用，出口 IP ${result.ip}，延迟 ${result.latency_ms}ms`,
+        )
+      } else {
+        toast.error(result.error ?? "代理测试失败")
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "代理测试失败")
+    } finally {
+      setTestingProxy(false)
+    }
+  }
+
+  async function handleCheckVersion() {
+    setCheckingVersion(true)
+    try {
+      const result = await apiFetch<AppVersion>("/version?force=1")
+      setVersionInfo(result)
+      appVersion.setData(result)
+      if (result.update_error) {
+        toast.error(result.update_error)
+      } else if (result.update_available && result.latest_version) {
+        toast.warning(`发现新版本 ${result.latest_version}`)
+      } else {
+        toast.success("当前已是最新版本")
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "检测更新失败")
+    } finally {
+      setCheckingVersion(false)
+    }
+  }
+
+  async function handleCreateBackup() {
+    setCreatingBackup(true)
+    try {
+      const result = await apiFetch<SystemBackupCreateResult>(
+        "/settings/backup/create",
+        { method: "POST" },
+      )
+      backupStatus.setData(result.status)
+      if (result.remote_upload?.enabled && !result.remote_upload.ok) {
+        toast.warning(result.message, {
+          description: result.remote_upload.error,
+        })
+      } else {
+        toast.success(result.message)
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "创建备份失败")
+    } finally {
+      setCreatingBackup(false)
+    }
+  }
+
+  async function handleDownloadBackup(file: SystemBackupFile) {
+    setDownloadingBackup(file.name)
+    try {
+      const res = await fetch(withAppBase(`/api${file.download_path}`), {
+        headers: getToken()
+          ? {
+              Authorization: `Bearer ${getToken()}`,
+            }
+          : undefined,
+      })
+      if (!res.ok) {
+        throw new Error(`下载失败 HTTP ${res.status}`)
+      }
+      const blob = await res.blob()
+      const url = window.URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = url
+      link.download = file.name
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.URL.revokeObjectURL(url)
+      toast.success("备份文件已开始下载")
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "下载备份失败")
+    } finally {
+      setDownloadingBackup(null)
+    }
+  }
+
+  saveShortcutRef.current = {
+    activeTab,
+    isDirty,
+    saving,
+    applying,
+    onSave: handleSave,
+  }
+
+  function scrollSettingsTop() {
+    const el = document.querySelector<HTMLElement>('[data-slot="workspace-scroll"]')
+    if (el && el.scrollTop > 24) {
+      el.scrollTo({ top: 0, behavior: "smooth" })
+    }
+  }
+
+  return (
+    <section className="space-y-4">
+      <PageHeader
+        icon={<MonitorCog className="size-4" />}
+        title="系统设置"
+        description="按运行、告警风控、网络与数据分组配置；支持 Ctrl/⌘+S 快速保存，保存后点击应用生效"
+        onRefresh={() => void triggerRefresh()}
+        refreshing={manualRefreshing || query.loading}
+      />
+
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+        <SystemSettingsScopeTabs
+          value={systemScope}
+          onChange={(nextScope) => {
+            setSystemScope(nextScope)
+            scrollSettingsTop()
+          }}
+          dirtyScopes={dirtyScopes}
+          activeSection={activeTab}
+          onSelectSection={(nextTab, scope) => {
+            if (scope) setSystemScope(scope)
+            changeSettingsTab(nextTab)
+            scrollSettingsTop()
+          }}
+          notificationHint={`${enabledNotificationCount} 启用 · ${recentFailed} 失败`}
+          captchaHint={
+            (captchas.data?.length ?? 0) > 0
+              ? `${captchas.data?.length ?? 0} 个 · ${formatCaptchaBalanceSummary(captchas.data ?? [])}`
+              : "暂未配置"
+          }
+          adaptiveStatusText={form.scheduler.adaptive.enabled ? form.scheduler.adaptive.mode : "已关闭"}
+          configStatusText={isDirty ? "存在未保存" : configSavedPendingApply ? "待应用" : "已同步"}
+          configPending={isDirty || configSavedPendingApply}
+        />
+
+        <div className="min-w-0 flex-1 space-y-4">
+          {activeTab === "system" ? (
+            <>
+              <SettingsBasicOverviewSections
+                form={form}
+                setForm={setForm}
+                systemScope={systemScope}
+                setSystemScope={setSystemScope}
+                changeSettingsTab={changeSettingsTab}
+                versionInfo={versionInfo}
+                checkingVersion={checkingVersion}
+                handleCheckVersion={() => void handleCheckVersion()}
+                enabledNotificationCount={enabledNotificationCount}
+                recentFailed={recentFailed}
+                lastSent={lastSent}
+                accountingSource={accountingSource.data ?? undefined}
+                captchas={captchas.data ?? []}
+                backupInfo={backupInfo ?? undefined}
+              />
+
+              <div className={cn("grid grid-cols-1 gap-4", systemScope !== "auth" && systemScope !== "scheduler" ? "hidden" : "")}>
+                <SettingsAuthSection
+                  form={form}
+                  setForm={setForm}
+                  systemScope={systemScope}
+                  authEnvironment={authEnvironment}
+                />
+
+                <SettingsSchedulerSection
+                  form={form}
+                  setForm={setForm}
+                  systemScope={systemScope}
+                  summary={summary}
+                  updateCPUGuard={updateCPUGuard}
+                  updateAdaptiveNumber={updateAdaptiveNumber}
+                  updatePriorityPreset={updatePriorityPreset}
+                  addPriorityPreset={addPriorityPreset}
+                  removePriorityPreset={removePriorityPreset}
+                  resetPriorityPresets={resetPriorityPresets}
+                />
+              </div>
+
+              <SettingsNotifyPolicySection
+                form={form}
+                setForm={setForm}
+                systemScope={systemScope}
+                updateNotifications={updateNotifications}
+              />
+
+              <SettingsBackupProxySections
+                form={form}
+                setForm={setForm}
+                systemScope={systemScope}
+                accountingSource={accountingSource}
+                backupStatus={backupStatus}
+                backupInfo={backupInfo}
+                testingProxy={testingProxy}
+                creatingBackup={creatingBackup}
+                downloadingBackup={downloadingBackup}
+                handleTestProxy={() => void handleTestProxy()}
+                handleCreateBackup={() => void handleCreateBackup()}
+                handleDownloadBackup={(file) => void handleDownloadBackup(file)}
+              />
+
+              <div className="ops-surface sticky bottom-2 z-10 flex flex-col gap-3 rounded-[var(--ui-panel-radius)] border bg-card/95 px-4 py-3 shadow-sm backdrop-blur-md sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 items-center gap-2 text-xs">
+                  {isDirty || configSavedPendingApply ? (
+                    <CircleAlert className="size-3.5 shrink-0 text-warning" />
+                  ) : (
+                    <CheckCircle2 className="size-3.5 shrink-0 text-success" />
+                  )}
+                  <span
+                    className={cn(
+                      "truncate",
+                      isDirty || configSavedPendingApply
+                        ? "font-medium text-warning"
+                        : "text-muted-foreground",
+                    )}
+                  >
+                    {isDirty
+                      ? `“${activeScope?.label ?? "当前"}”有未保存修改`
+                      : configSavedPendingApply
+                        ? "已写入文件，点击“应用生效”使其生效"
+                        : "已与配置同步"}
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 sm:pr-14">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="gap-1.5 text-xs"
+                    onClick={resetCurrentScope}
+                    disabled={!isCurrentScopeDirty || saving || applying}
+                    title="只撤销当前分类的未保存修改"
+                  >
+                    <RotateCcw className="size-3.5" />
+                    撤销本节
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={isDirty ? "default" : "outline"}
+                    className="gap-1.5"
+                    onClick={() => void handleSave()}
+                    disabled={saving || applying || !isDirty}
+                    title="快捷键 Ctrl+S / ⌘+S"
+                  >
+                    {isDirty ? <span className="size-1.5 rounded-full bg-warning" aria-hidden="true" /> : null}
+                    {saving ? "保存中..." : "保存"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={!isDirty && configSavedPendingApply ? "default" : "outline"}
+                    onClick={() => void handleApply()}
+                    disabled={saving || applying}
+                  >
+                    {applying ? "应用中..." : !isDirty && configSavedPendingApply ? "应用生效" : "应用"}
+                  </Button>
+                </div>
+              </div>
+            </>
+          ) : activeTab === "notifications" ? (
+            <SettingsNotificationsTab
+              notificationScope={notificationScope}
+              changeNotificationScope={changeNotificationScope}
+              enabledNotificationCount={enabledNotificationCount}
+              visibleNotifications={visibleNotifications}
+              routedEventCount={routedEventCount}
+              lastSent={lastSent ?? undefined}
+              recentFailed={recentFailed}
+              loading={notifications.loading}
+              busyNotificationID={busyNotificationID}
+              onOpenSubscriptions={(channel) => {
+                setNotificationDialogMode("subscriptions")
+                setEditingNotification(channel)
+                setNotificationOpen(true)
+              }}
+              onOpenNewDelivery={() => {
+                setNotificationDialogMode("delivery")
+                setEditingNotification(null)
+                setNotificationOpen(true)
+              }}
+              onTestNotification={(channel) => void handleTestNotification(channel)}
+              onEditDelivery={(channel) => {
+                setNotificationDialogMode("delivery")
+                setEditingNotification(channel)
+                setNotificationOpen(true)
+              }}
+              onDeleteNotification={(channel) => void handleDeleteNotification(channel)}
+            />
+          ) : activeTab === "proxy-pools" ? (
+            <Suspense fallback={<PageLoading />}>
+              <ProxyPoolsEmbeddedView embedded />
+            </Suspense>
+          ) : (
+            <SettingsCaptchaTab
+              items={captchas.data ?? []}
+              loading={captchas.loading}
+              busyCaptchaID={busyCaptchaID}
+              onCreate={() => {
+                setEditingCaptcha(null)
+                setCaptchaOpen(true)
+              }}
+              onEdit={(item) => {
+                setEditingCaptcha(item)
+                setCaptchaOpen(true)
+              }}
+              onRefreshBalance={(item) => void handleRefreshCaptchaBalance(item)}
+              onDelete={(item) => void handleDeleteCaptcha(item)}
+            />
+          )}
+        </div>
+      </div>
+
+      {notificationDialogMounted ? (
+        <Suspense fallback={null}>
+          <NotificationFormDialog
+            open={notificationOpen}
+            onOpenChange={(open) => {
+              setNotificationOpen(open)
+              if (!open) setEditingNotification(null)
+            }}
+            channel={editingNotification}
+            mode={notificationDialogMode}
+          />
+        </Suspense>
+      ) : null}
+
+      {captchaDialogMounted ? (
+        <Suspense fallback={null}>
+          <CaptchaFormDialog
+            open={captchaOpen}
+            onOpenChange={(open) => {
+              setCaptchaOpen(open)
+              if (!open) setEditingCaptcha(null)
+            }}
+            config={editingCaptcha}
+          />
+        </Suspense>
+      ) : null}
+
+      {confirmDialog}
+    </section>
+  )
+}

@@ -1,0 +1,371 @@
+"use client"
+
+import { useCallback, useEffect, useMemo, useState } from "react"
+import { Navigate, useSearchParams } from "react-router-dom"
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeftRight,
+  Clock3,
+  Coins,
+  Database,
+  Gauge,
+  Timer,
+  Zap,
+} from "lucide-react"
+import { DateRangePickerPopover, shanghaiToday } from "@/components/ui/date-picker"
+import { TargetCountdown } from "@/components/ui/countdown-timer"
+import { PageHeader } from "@/components/ui/page-header"
+import { Segmented } from "@/components/ui/segmented"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { ErrorIgnoreChips } from "@/components/monitor/error-ignore-chips"
+import { InstanceDataNotice } from "@/components/monitor/instance-data-notice"
+import { Sub2APIRequiredNotice } from "@/components/monitor/sub2api-required-notice"
+import { ErrorFingerprintCard, RuntimeTrafficTrendChart } from "@/components/charts/runtime-charts"
+import { useIgnoredErrorClasses } from "@/lib/error-ignore-filter"
+import { useOpsWorkspace } from "@/lib/ops-workspace-context"
+import {
+  useOHLaoOfficialTelemetry,
+  useOHLaoRuntimeHotState,
+  useOHLaoRuntimeSnapshot,
+  useOwnedSites,
+  useSystemCapabilities,
+} from "@/lib/queries"
+import { OfficialStatusStrip } from "@/features/pools/official-telemetry-widgets"
+import { useAutoRefreshInterval } from "@/lib/use-auto-refresh-interval"
+import { useManualRefresh } from "@/lib/use-manual-refresh"
+import type {
+  OHLaoErrorFingerprint,
+  OHLaoErrorLog,
+  OHLaoHotAccount,
+  OHLaoJobHeartbeat,
+  OHLaoRuntimeTimelinePoint,
+} from "@/lib/api-types"
+import { NewAPIRuntimeWorkspace } from "@/features/runtime/newapi-runtime-workspace"
+import {
+  ErrorDetailDialog,
+  ErrorTable,
+  GroupTable,
+  HeartbeatMatrixPanel,
+  HotAccountPanel,
+  OpsPanel,
+  RuntimeCompactPanel,
+  RuntimeHotStatePanel,
+} from "@/features/runtime/runtime-panels"
+import {
+  compact,
+  decimal,
+  MetricCard,
+  ms,
+  parseSelectedSiteID,
+  percent,
+  REFRESH_INTERVALS,
+  SourceBadge,
+  StatusStrip,
+  timeOnly,
+  WINDOWS,
+  type GroupMode,
+  type RefreshIntervalKey,
+  type RuntimeWindowKey,
+} from "@/features/runtime/shared"
+
+export { GroupTable, HeartbeatMatrixPanel }
+
+const EMPTY_TIMELINE: OHLaoRuntimeTimelinePoint[] = []
+const EMPTY_FINGERPRINTS: OHLaoErrorFingerprint[] = []
+const EMPTY_HEARTBEATS: OHLaoJobHeartbeat[] = []
+const EMPTY_GROUPS: NonNullable<ReturnType<typeof useOHLaoRuntimeSnapshot>["data"]>["groups"] = []
+const EMPTY_HOT_ACCOUNTS: OHLaoHotAccount[] = []
+const EMPTY_ERRORS: OHLaoErrorLog[] = []
+
+export function RuntimeWorkspace({ view = "overview" }: { view?: "overview" | "alerts" } = {}) {
+  const [searchParams] = useSearchParams()
+  const { isMainInstance, selectedInstanceID } = useOpsWorkspace()
+  const ownedSites = useOwnedSites()
+  const capabilities = useSystemCapabilities()
+  const schedulerView = searchParams.get("view") === "scheduler"
+  const sub2Connected = capabilities.data ? capabilities.data.sub2api_connected : true
+  const selectedSiteID = parseSelectedSiteID(selectedInstanceID)
+  const selectedSite = useMemo(
+    () => (!isMainInstance ? (ownedSites.data ?? []).find((site) => site.id === selectedSiteID) ?? null : null),
+    [isMainInstance, ownedSites.data, selectedSiteID],
+  )
+  const [windowKey, setWindowKey] = useState<RuntimeWindowKey>("5m")
+  const [customStart, setCustomStart] = useState(() => shanghaiToday(-6))
+  const [customEnd, setCustomEnd] = useState(() => shanghaiToday(0))
+  const [refreshIntervalKey, setRefreshIntervalKey] = useState<RefreshIntervalKey>("30")
+  const { selected: ignoredErrors, queryValue: ignoreErrorsQuery, toggleClass, resetDefaults } = useIgnoredErrorClasses()
+  const runtimeEnabled = isMainInstance && !schedulerView && sub2Connected
+  const snapshot = useOHLaoRuntimeSnapshot(windowKey, false, runtimeEnabled, ignoreErrorsQuery, customStart, customEnd)
+  const hotState = useOHLaoRuntimeHotState(windowKey === "7d" || windowKey === "custom" ? "24h" : windowKey, false, runtimeEnabled)
+  const officialWindow = windowKey === "24h" || windowKey === "7d" || windowKey === "custom" ? "24h" : windowKey === "6h" ? "6h" : "1h"
+  const officialTelemetry = useOHLaoOfficialTelemetry(officialWindow, runtimeEnabled)
+  const data = snapshot.data
+  const pool = data?.account_pool
+  const traffic = data?.traffic
+  const ops = data?.ops
+  const server = data?.server
+  const windowLabel = data?.window?.label ?? WINDOWS.find((item) => item.key === windowKey)?.label ?? "5分钟"
+  const windowPrefixLabel = windowKey === "custom" ? windowLabel : `近 ${windowLabel}`
+  const [errorDetail, setErrorDetail] = useState<OHLaoErrorLog | null>(null)
+  const [groupMode, setGroupMode] = useState<GroupMode>("group")
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({
+    hotAccounts: true,
+  })
+  const refreshInterval = REFRESH_INTERVALS.find((item) => item.key === refreshIntervalKey) ?? REFRESH_INTERVALS[2]
+  const lastRefreshTime = data?.generated_at ?? null
+
+  const { nextRefreshAt, resetTimer } = useAutoRefreshInterval({
+    enabled: runtimeEnabled,
+    intervalMs: refreshInterval.ms,
+    onTick: () => Promise.all([snapshot.refetch(), hotState.refetch()]),
+  })
+
+  const { refreshing: manualRefreshing, triggerRefresh } = useManualRefresh({
+    onRefresh: async () => {
+      if (schedulerView) return
+      await Promise.all([snapshot.forceRefetch(), hotState.forceRefetch()])
+      resetTimer()
+    },
+    loading: snapshot.loading || hotState.loading || snapshot.fetching || hotState.fetching,
+    successMessage: "实时监控已刷新",
+    errorMessage: "实时监控刷新失败",
+  })
+
+  const setPanelCollapsed = useCallback((key: string, next: boolean) => {
+    setCollapsed((current) => ({ ...current, [key]: next }))
+  }, [])
+  const handleOpsCollapsed = useCallback((next: boolean) => setPanelCollapsed("ops", next), [setPanelCollapsed])
+  const handleResourceCollapsed = useCallback((next: boolean) => setPanelCollapsed("resource", next), [setPanelCollapsed])
+  const handleGroupsCollapsed = useCallback((next: boolean) => setPanelCollapsed("groups", next), [setPanelCollapsed])
+  const handleHotStateCollapsed = useCallback((next: boolean) => setPanelCollapsed("hotState", next), [setPanelCollapsed])
+  const handleHotAccountsCollapsed = useCallback((next: boolean) => setPanelCollapsed("hotAccounts", next), [setPanelCollapsed])
+  const handleErrorsCollapsed = useCallback((next: boolean) => setPanelCollapsed("errors", next), [setPanelCollapsed])
+
+  if (schedulerView) {
+    return <Navigate to="/scheduler" replace />
+  }
+
+  if (!isMainInstance) {
+    if (selectedSite?.site_kind === "newapi") {
+      return <NewAPIRuntimeWorkspace site={selectedSite} />
+    }
+    return (
+      <div className="space-y-3">
+        <InstanceDataNotice
+          title="当前副站尚未接入实时监控数据源"
+          detail={`实例 ${selectedInstanceID} 暂未接入 collector。`}
+        />
+      </div>
+    )
+  }
+
+  if (capabilities.data && !capabilities.data.sub2api_connected) {
+    return (
+      <div className="space-y-3">
+        <Sub2APIRequiredNotice feature="实时监控与运行热态" />
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        icon={<Activity className="size-4" />}
+        title={view === "alerts" ? "异常热态监控" : "实时监控"}
+        description={view === "alerts" ? "聚焦错误指纹聚类、热态账号追踪与实时错误明细" : "实时请求水位、首字延迟、吞吐趋势与分组并发态势"}
+        filters={
+          <>
+            <Segmented
+              ariaLabel="监控时间窗口"
+              value={windowKey}
+              onValueChange={setWindowKey}
+              options={WINDOWS.map((item) => ({ value: item.key, label: item.label }))}
+            />
+            {windowKey === "custom" ? (
+              <DateRangePickerPopover
+                ariaLabel="实时监控自定义日期范围"
+                start={customStart}
+                end={customEnd}
+                maxDate={shanghaiToday(0)}
+                onChange={(nextStart, nextEnd) => {
+                  setCustomStart(nextStart)
+                  setCustomEnd(nextEnd)
+                }}
+              />
+            ) : null}
+          </>
+        }
+        status={
+          <>
+            <div className="flex items-center gap-1 rounded-[var(--ui-radius)] border border-border/70 bg-muted/25 px-1.5 py-0.5">
+              <Clock3 className="size-3 text-muted-foreground" />
+              <Select value={refreshIntervalKey} onValueChange={(value) => setRefreshIntervalKey(value as RefreshIntervalKey)}>
+                <SelectTrigger size="sm" className="h-6 w-[68px] border-0 bg-transparent px-1 text-xs shadow-none">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  {REFRESH_INTERVALS.map((item) => (
+                    <SelectItem key={item.key} value={item.key}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <span className="tabular-nums">{timeOnly(lastRefreshTime)}</span>
+            <TargetCountdown targetMs={refreshInterval.ms > 0 ? nextRefreshAt : null} idleLabel="自动关" />
+            <SourceBadge connected={data?.source?.connected} error={data?.source?.error} />
+          </>
+        }
+        onRefresh={() => void triggerRefresh()}
+        refreshing={manualRefreshing}
+      />
+
+      <div className="space-y-2">
+        <div className="ops-surface flex flex-wrap items-center justify-between gap-2 rounded-[var(--ui-panel-radius)] border px-3 py-2">
+          <StatusStrip server={server} />
+          <ErrorIgnoreChips
+            selected={ignoredErrors}
+            onToggle={toggleClass}
+            onReset={resetDefaults}
+            ignoredCount={traffic?.ignored_errors}
+          />
+        </div>
+
+        <OfficialStatusStrip
+          items={officialTelemetry.data?.official_status}
+          guardActiveVendors={officialTelemetry.data?.guard_active_vendors}
+          loading={officialTelemetry.loading}
+          compact
+        />
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 @min-[1200px]:grid-cols-8">
+        <MetricCard
+          icon={Activity}
+          label={`${windowPrefixLabel} 请求`}
+          value={compact(traffic?.requests)}
+          hint={`流式 ${compact(traffic?.stream)} · 非流 ${compact(traffic?.non_stream)}`}
+        />
+        <MetricCard
+          icon={AlertTriangle}
+          label={`${windowPrefixLabel} 错误率`}
+          value={percent(traffic?.error_rate)}
+          hint={`有效 ${compact(traffic?.errors)} · 已滤 ${compact(traffic?.ignored_errors)}`}
+          tone={(traffic?.errors ?? 0) > 0 ? "danger" : "success"}
+        />
+        <MetricCard
+          icon={Timer}
+          label="首 token"
+          value={ms(traffic?.ttft_p50_ms)}
+          hint={`P90 ${ms(traffic?.ttft_p90_ms)} · 样本 ${compact(ops?.samples)}`}
+        />
+        <MetricCard
+          icon={Database}
+          label="开启账号"
+          value={compact(pool?.schedulable)}
+          hint={`关 ${compact(pool?.unschedulable)} · 冷 ${compact(pool?.cooling)}`}
+          tone={(pool?.cooling ?? 0) > 0 ? "warning" : "success"}
+        />
+        <MetricCard
+          icon={Gauge}
+          label="平均 QPS"
+          value={decimal(ops?.avg_qps, 2)}
+          hint={`峰值 ${decimal(ops?.max_qps, 2)}`}
+        />
+        <MetricCard
+          icon={Zap}
+          label="平均 TPS"
+          value={compact(ops?.avg_tps)}
+          hint="每秒输出 Token"
+        />
+        <MetricCard
+          icon={Coins}
+          label="窗口 Token"
+          value={compact(ops?.token_consumed)}
+          hint={`近 ${windowLabel} 消耗`}
+        />
+        <MetricCard
+          icon={ArrowLeftRight}
+          label="账号切换"
+          value={compact(ops?.account_switch_count)}
+          hint={`近 ${windowLabel} 切号`}
+          tone={(ops?.account_switch_count ?? 0) > 0 ? "warning" : "brand"}
+        />
+      </div>
+
+      {view === "overview" ? (
+        <RuntimeTrafficTrendChart timeline={data?.timeline ?? EMPTY_TIMELINE} windowLabel={windowLabel} />
+      ) : (
+        <ErrorFingerprintCard items={data?.error_fingerprints ?? EMPTY_FINGERPRINTS} windowLabel={windowLabel} />
+      )}
+
+      <div className="grid grid-cols-1 items-stretch gap-3 xl:grid-cols-2">
+        <OpsPanel
+          ops={ops}
+          windowLabel={windowLabel}
+          collapsed={Boolean(collapsed.ops)}
+          onCollapsedChange={handleOpsCollapsed}
+        />
+        <RuntimeCompactPanel
+          server={server}
+          traffic={traffic}
+          ops={ops}
+          windowLabel={windowLabel}
+          heartbeats={data?.heartbeats ?? EMPTY_HEARTBEATS}
+          collapsed={Boolean(collapsed.resource)}
+          onCollapsedChange={handleResourceCollapsed}
+        />
+      </div>
+
+      {view === "overview" ? (
+        <GroupTable
+          groups={data?.groups ?? EMPTY_GROUPS}
+          windowLabel={windowLabel}
+          loading={snapshot.loading}
+          collapsed={Boolean(collapsed.groups)}
+          onCollapsedChange={handleGroupsCollapsed}
+        />
+      ) : (
+        <>
+          <RuntimeHotStatePanel
+            snapshot={hotState.data}
+            loading={hotState.loading}
+            windowLabel={windowLabel}
+            collapsed={Boolean(collapsed.hotState)}
+            onCollapsedChange={handleHotStateCollapsed}
+          />
+
+          <HotAccountPanel
+            items={data?.hot_accounts ?? EMPTY_HOT_ACCOUNTS}
+            mode={groupMode}
+            onModeChange={setGroupMode}
+            collapsed={Boolean(collapsed.hotAccounts)}
+            onCollapsedChange={handleHotAccountsCollapsed}
+          />
+
+          <ErrorTable
+            title={`${windowPrefixLabel} 最新错误`}
+            items={data?.errors ?? EMPTY_ERRORS}
+            onOpen={setErrorDetail}
+            collapsed={Boolean(collapsed.errors)}
+            onCollapsedChange={handleErrorsCollapsed}
+          />
+        </>
+      )}
+
+      <ErrorDetailDialog error={errorDetail} onOpenChange={(open) => !open && setErrorDetail(null)} />
+    </div>
+  )
+}
+
+export default function RuntimePage() {
+  return <RuntimeWorkspace view="overview" />
+}
