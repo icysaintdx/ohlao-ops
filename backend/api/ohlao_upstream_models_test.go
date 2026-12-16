@@ -9,9 +9,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
+
+func TestCompletePlazaRows(t *testing.T) {
+	items := []connector.ModelPlazaModel{{GroupName: "standard", Name: "demo"}}
+	for _, invalid := range []*connector.ModelPlazaResult{
+		nil, {Complete: true}, {Models: 1, Items: items},
+		{Complete: true, Models: 2, Items: items},
+		{Complete: true, Models: 2, Items: append(items, items[0])},
+	} {
+		if rows, err := completePlazaRows(storage.Channel{}, invalid); err == nil || rows != nil {
+			t.Fatalf("unsafe replacement: %+v", invalid)
+		}
+	}
+	rows, err := completePlazaRows(storage.Channel{}, &connector.ModelPlazaResult{Complete: true, Models: 1, Items: items})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("complete response rejected: %v", err)
+	}
+}
 
 func TestUpstreamModelsAggregatedOfficialMismatchAndCNConversion(t *testing.T) {
 	gin.SetMode(gin.TestMode)

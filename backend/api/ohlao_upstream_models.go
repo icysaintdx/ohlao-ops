@@ -171,7 +171,14 @@ func RunOHLaoModelPlazaSync(ctx context.Context, d *Deps, channelIDs map[uint]bo
 			out.Items = append(out.Items, item)
 			continue
 		}
-		rows := buildUpstreamModelRows(channel, plaza)
+		rows, validationErr := completePlazaRows(channel, plaza)
+		if validationErr != nil {
+			item.Error = validationErr.Error()
+			out.Failed++
+			failed = append(failed, channel.Name+": "+item.Error)
+			out.Items = append(out.Items, item)
+			continue
+		}
 		diff, saveErr := d.UpstreamModels.ReplaceChannelWithDiff(channel.ID, rows)
 		if saveErr != nil {
 			item.Error = saveErr.Error()
@@ -227,6 +234,17 @@ func ohlaoFetchModelPlaza(ctx context.Context, d *Deps, channel *storage.Channel
 		session = nil
 	}
 	return getter.GetModelPlaza(channelCtx, resolved, session)
+}
+
+func completePlazaRows(channel storage.Channel, plaza *connector.ModelPlazaResult) ([]storage.UpstreamModel, error) {
+	if plaza == nil || !plaza.Complete || len(plaza.Items) == 0 || plaza.Models != len(plaza.Items) {
+		return nil, errors.New("模型广场数据不完整或为空，已保留上次目录")
+	}
+	rows := buildUpstreamModelRows(channel, plaza)
+	if len(rows) != len(plaza.Items) {
+		return nil, errors.New("模型广场存在重复的分组和模型，已保留上次目录")
+	}
+	return rows, nil
 }
 
 func buildUpstreamModelRows(channel storage.Channel, plaza *connector.ModelPlazaResult) []storage.UpstreamModel {
