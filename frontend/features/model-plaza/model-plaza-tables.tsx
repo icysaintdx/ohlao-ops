@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Calculator,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -242,13 +243,37 @@ function OfferLinkageBadge({ offer }: { offer: EnrichedUpstreamModelOffer }) {
   )
 }
 
-function OfferQuickActions({ offer }: { offer: EnrichedUpstreamModelOffer }) {
+function OfferQuickActions({
+  offer,
+  onOpenCalculator,
+}: {
+  offer: EnrichedUpstreamModelOffer
+  onOpenCalculator?: (offer: EnrichedUpstreamModelOffer) => void
+}) {
   const keysTo = buildChannelKeysLink(offer.ChannelID, offer.GroupName)
   const hubTo = buildKeyHubLink(offer.ChannelName, offer.GroupName)
   const pricingTo = buildChannelPricingLink(offer.ChannelName)
+  const canConvertToSecond =
+    Boolean(onOpenCalculator) &&
+    offer.Category === "video" &&
+    offer.ModelRatio > 0 &&
+    offer.Platform !== "kunzai"
 
   return (
-    <div className="flex items-center justify-end gap-1">
+    <div className="flex flex-wrap items-center justify-end gap-1">
+      {canConvertToSecond ? (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-7 gap-1 rounded-[var(--ui-radius)] px-2 text-xs"
+          title="按该渠道、分组、模型的 Token 价格换算视频按秒价"
+          onClick={() => onOpenCalculator?.(offer)}
+        >
+          <Calculator className="size-3" />
+          按秒价
+        </Button>
+      ) : null}
       {offer.key_status !== "none" ? (
         <Button asChild variant="outline" size="sm" className="h-7 gap-1 rounded-[var(--ui-radius)] px-2 text-xs">
           <RouterSafeLink to={hubTo} title="前往全网密钥池定位该渠道分组的纳管密钥">
@@ -288,10 +313,12 @@ export function AggregatedModelsTable({
   items,
   expandedKeys,
   onToggleExpand,
+  onOpenCalculator,
 }: {
   items: AggregatedUpstreamModel[]
   expandedKeys: Set<string>
   onToggleExpand: (modelKey: string) => void
+  onOpenCalculator?: (offer: EnrichedUpstreamModelOffer) => void
 }) {
   return (
     <div className="rounded-[var(--ui-radius)] border border-border/70">
@@ -636,7 +663,7 @@ export function AggregatedModelsTable({
                                     </TableCell>
 
                                     <TableCell className="text-right align-middle">
-                                      <OfferQuickActions offer={offer} />
+                                      <OfferQuickActions offer={offer} onOpenCalculator={onOpenCalculator} />
                                     </TableCell>
                                   </TableRow>
                                 )
@@ -657,7 +684,13 @@ export function AggregatedModelsTable({
   )
 }
 
-export function DetailOffersTable({ items }: { items: EnrichedUpstreamModelOffer[] }) {
+export function DetailOffersTable({
+  items,
+  onOpenCalculator,
+}: {
+  items: EnrichedUpstreamModelOffer[]
+  onOpenCalculator?: (offer: EnrichedUpstreamModelOffer) => void
+}) {
   return (
     <div className="rounded-[var(--ui-radius)] border border-border/70">
       <Table className="w-full min-w-[1220px] table-fixed" ariaLabel="上游模型全量明细表">
@@ -746,7 +779,7 @@ export function DetailOffersTable({ items }: { items: EnrichedUpstreamModelOffer
                   <OfferLinkageBadge offer={row} />
                 </TableCell>
                 <TableCell className="text-right align-middle">
-                  <OfferQuickActions offer={row} />
+                  <OfferQuickActions offer={row} onOpenCalculator={onOpenCalculator} />
                 </TableCell>
               </TableRow>
             )

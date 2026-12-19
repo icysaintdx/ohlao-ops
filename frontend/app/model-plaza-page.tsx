@@ -5,6 +5,7 @@ import {
   Activity,
   AlertTriangle,
   Boxes,
+  Calculator,
   CheckCircle2,
   Coins,
   Database,
@@ -36,6 +37,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { EmptyState, ErrorAlert, PageLoading } from "@/components/ui/state-feedback"
+import { VideoTokenCalculatorDialog } from "@/components/model-plaza/video-token-calculator-dialog"
 import {
   AggregatedModelsTable,
   DetailOffersTable,
@@ -61,6 +63,7 @@ import { usePageCommands, type PageContextCommand } from "@/lib/page-context-act
 import { useOptionalOpsWorkspace } from "@/lib/ops-workspace-context"
 import { useChannels } from "@/lib/queries"
 import { cn } from "@/lib/utils"
+import type { VideoPricingSource } from "@/lib/video-token-pricing"
 
 const ALL_VALUE = "__all__"
 
@@ -76,6 +79,20 @@ function readInitialPlazaParam(name: string): string {
 
 const VALID_VIEW_MODES = new Set<ModelPlazaViewMode>(["aggregated", "detail", "changes"])
 const DETAIL_VALID_SORTS = new Set(["channels_desc", "mismatch_first", "ratio_asc", "changed_first"])
+
+function calculatorSourceOf(offer: EnrichedUpstreamModelOffer): VideoPricingSource {
+  return {
+    id: offer.ID,
+    channelId: offer.ChannelID,
+    channelName: offer.ChannelName,
+    groupName: offer.GroupName,
+    modelName: offer.ModelName,
+    description: offer.Description,
+    modelRatio: offer.ModelRatio,
+    pricingJson: offer.PricingJSON,
+    rawJson: offer.RawJSON,
+  }
+}
 
 export function ModelPlazaPage() {
   const workspace = useOptionalOpsWorkspace()
@@ -130,6 +147,16 @@ export function ModelPlazaPage() {
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [calculatorOpen, setCalculatorOpen] = useState(false)
+  const [calculatorRow, setCalculatorRow] = useState<EnrichedUpstreamModelOffer | null>(null)
+  const calculatorSource = useMemo(
+    () => (calculatorRow ? calculatorSourceOf(calculatorRow) : null),
+    [calculatorRow],
+  )
+  const openCalculator = useCallback((offer?: EnrichedUpstreamModelOffer) => {
+    setCalculatorRow(offer ?? null)
+    setCalculatorOpen(true)
+  }, [])
 
   const loadGroups = useCallback(async () => {
     const query = channelID ? `?channel_id=${channelID}` : ""
@@ -496,6 +523,16 @@ export function ModelPlazaPage() {
         refreshing={loading}
         actions={
           <>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs"
+              onClick={() => openCalculator()}
+            >
+              <Calculator className="size-3.5" />
+              Token 转秒价
+            </Button>
             <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs">
               <RouterSafeLink to="/channels/key-hub">
                 <Database className="size-3.5" />
@@ -986,6 +1023,7 @@ export function ModelPlazaPage() {
                   items={aggRows}
                   expandedKeys={expandedKeys}
                   onToggleExpand={toggleExpand}
+                  onOpenCalculator={openCalculator}
                 />
                 <DataPagination
                   page={page}
@@ -1018,7 +1056,7 @@ export function ModelPlazaPage() {
               />
             ) : (
               <div>
-                <DetailOffersTable items={detailRows} />
+                <DetailOffersTable items={detailRows} onOpenCalculator={openCalculator} />
                 <DataPagination
                   page={page}
                   pageSize={pageSize}
@@ -1074,6 +1112,14 @@ export function ModelPlazaPage() {
           )}
         </CardContent>
       </Card>
+      <VideoTokenCalculatorDialog
+        open={calculatorOpen}
+        onOpenChange={setCalculatorOpen}
+        source={calculatorSource}
+        initialChannelId={channelID}
+        initialGroup={group}
+        initialKeyword={keyword}
+      />
     </div>
   )
 }
