@@ -409,6 +409,9 @@ export function VideoTokenCalculatorDialog({
     })
   }, [form.resolutions, form.aspect, discountNum, fpsNum, outputSecondsNum])
 
+  const inputVideoCost = quote ? quote.outputPerSecondPrice * inputSecondsNum : 0
+  const outputVideoCost = quote ? quote.outputPerSecondPrice * outputSecondsNum : 0
+
   function applyLinkedRow(row: LinkedRow) {
     setForm((prev) => keepDisplayPrefs(buildInitialState(row), prev))
   }
@@ -554,7 +557,12 @@ export function VideoTokenCalculatorDialog({
       `官方 ${officialText(currentRow, withVideo)} / 百万 token × ${form.discount} 折 = ${formatYuan(quote.discountedUnitPrice, 2)} / 百万 token`,
       `输出 ${formatYuan(quote.outputPerSecondPrice, 4)}/秒`,
       withVideo
-        ? `含 ${inputSecondsNum}s 输入视频 + ${outputSecondsNum}s 输出：总价 ${formatYuan(quote.totalPrice, 4)}（摊到输出每秒 ${formatYuan(quote.effectivePerOutputSecond, 4)}）`
+        ? [
+            `含 ${inputSecondsNum}s 参考视频 + ${outputSecondsNum}s 输出：总价 ${formatYuan(quote.totalPrice, 4)}`,
+            `参考视频每秒 ${formatYuan(quote.outputPerSecondPrice, 4)}；参考视频合计 ${formatYuan(inputVideoCost, 4)}`,
+            `输出视频每秒 ${formatYuan(quote.outputPerSecondPrice, 4)}；输出视频合计 ${formatYuan(outputVideoCost, 4)}`,
+            `把参考视频费用摊到输出每秒 ${formatYuan(quote.effectivePerOutputSecond, 4)}`,
+          ].join("\n")
         : `${outputSecondsNum}s 每条：${formatYuan(quote.totalPrice, 4)}`,
     ].join("\n")
     try {
@@ -932,14 +940,42 @@ export function VideoTokenCalculatorDialog({
                 <>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-muted-foreground">
-                      含 {inputSecondsNum}s 输入 → 总 token
+                      {inputSecondsNum}s 参考视频 → 输入 token
                     </span>
                     <span className="font-medium text-foreground">
-                      {formatTokens(quote.totalTokens)}
+                      {formatTokens(quote.inputTokens)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-muted-foreground">摊到输出每秒</span>
+                    <span className="text-muted-foreground">参考视频每秒（输入）</span>
+                    <span className="font-medium text-foreground">
+                      {formatYuan(quote.outputPerSecondPrice, 4)} / 秒
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">输出视频每秒</span>
+                    <span className="font-medium text-foreground">
+                      {formatYuan(quote.outputPerSecondPrice, 4)} / 秒
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">
+                      参考视频合计（{inputSecondsNum}s）
+                    </span>
+                    <span className="font-medium text-foreground">
+                      {formatYuan(inputVideoCost, 4)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">
+                      输出视频合计（{outputSecondsNum}s）
+                    </span>
+                    <span className="font-medium text-foreground">
+                      {formatYuan(outputVideoCost, 4)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">把参考视频费用摊到输出每秒</span>
                     <span className="font-medium text-foreground">
                       {formatYuan(quote.effectivePerOutputSecond, 4)} / 秒
                     </span>
@@ -950,8 +986,9 @@ export function VideoTokenCalculatorDialog({
 
             {withVideo ? (
               <p className="text-[11px] leading-4 text-muted-foreground">
-                含输入视频时，火山方舟官方有「最低 token 用量」保底；本计算器按公式估算，未叠加保底，
-                最终以 API 返回的 usage.completion_tokens 为准。
+                含参考视频时，整次请求（输入 token + 输出 token）按「含输入视频」较低单价计费，所以参考视频和输出视频每秒单价相同；
+                「把参考视频费用摊到输出每秒」=（参考视频合计 + 输出视频合计）÷ 输出时长。
+                火山方舟官方另有「最低 token 用量」保底，本计算器按公式估算，未叠加保底，最终以 API 返回的 usage.completion_tokens 为准。
               </p>
             ) : null}
 
