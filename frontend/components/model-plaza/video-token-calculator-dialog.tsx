@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react"
-import { Calculator, Copy, ExternalLink, RotateCcw } from "lucide-react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { Calculator, Copy, ExternalLink, Link2, RotateCcw } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -13,11 +13,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { apiFetch } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import {
   ASPECT_RATIOS,
   OFFICIAL_PRESETS,
-  RESOLUTION_META,
   dimensionsFor,
   formatCompactNumber,
   formatTokens,
@@ -36,6 +36,9 @@ type CalculatorDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   source?: VideoPricingSource | null
+  initialChannelId?: string
+  initialGroup?: string
+  initialKeyword?: string
 }
 
 type FormState = {
@@ -53,6 +56,25 @@ type FormState = {
   fps: string
   outputSeconds: string
   inputSeconds: string
+}
+
+type ApiCatalogRow = {
+  ID: number
+  ChannelID: number
+  ChannelName?: string
+  GroupName?: string
+  ModelName?: string
+  ModelRatio?: number
+  PricingJSON?: string
+  RawJSON?: string
+}
+
+type LinkedRow = VideoPricingSource & {
+  id: number | string
+  channelId?: number
+  channelName: string
+  groupName: string
+  modelName: string
 }
 
 const OFFICIAL_TABLE_URL =
@@ -94,6 +116,40 @@ function buildInitialState(source?: VideoPricingSource | null): FormState {
   }
 }
 
+function linkedRowOf(raw: ApiCatalogRow): LinkedRow {
+  return {
+    id: raw.ID,
+    channelId: raw.ChannelID,
+    channelName: raw.ChannelName || `渠道 #${raw.ChannelID}`,
+    groupName: raw.GroupName || "",
+    modelName: raw.ModelName || "",
+    modelRatio: Number(raw.ModelRatio) || 0,
+    pricingJson: raw.PricingJSON || "",
+    rawJson: raw.RawJSON || "",
+  }
+}
+
+function linkedRowOfSource(source: VideoPricingSource): LinkedRow {
+  return {
+    id: source.id ?? `${source.channelName || ""}|${source.groupName || ""}|${source.modelName || ""}`,
+    channelId: source.channelId,
+    channelName: source.channelName || "当前渠道",
+    groupName: source.groupName || "",
+    modelName: source.modelName || "",
+    modelRatio: Number(source.modelRatio) || 0,
+    pricingJson: source.pricingJson || "",
+    rawJson: source.rawJson || "",
+  }
+}
+
+function channelKeyOf(row: Pick<LinkedRow, "channelId" | "channelName">): string {
+  return row.channelId ? String(row.channelId) : `name:${row.channelName}`
+}
+
+function modelKeyOf(row: LinkedRow): string {
+  return String(row.id)
+}
+
 function officialText(row: VideoResolutionOfficialPrice, withVideo: boolean): string {
   if (withVideo) {
     return row.hasWithVideo ? formatYuan(row.officialWithVideo, 2) : "未配置"
@@ -101,16 +157,194 @@ function officialText(row: VideoResolutionOfficialPrice, withVideo: boolean): st
   return formatYuan(row.officialWithoutVideo, 2)
 }
 
+function uniqueSorted(values: string[]): string[] {
+  return Array.from(new Set(values.filter(Boolean))).sort((a, b) => a.localeCompare(b, "zh-CN"))
+}
+
+function preferredGroup(groups: string[]): string {
+  if (!groups.length) return ""
+  const favorite = groups.find((name) => name.includes("3.5折") && !name.includes("无480p"))
+  return favorite || groups.find((name) => name.includes("3.5折")) || groups[0]
+}
+
+function preferredModel(rows: LinkedRow[]): LinkedRow | null {
+  if (!rows.length) return null
+  const sorted = [...rows].sort((a, b) => a.modelName.localeCompare(b.modelName, "zh-CN"))
+  return (
+    sorted.find((row) => /seedance-2-6(?!-flash)/i.test(row.modelName)) ||
+    sorted.find((row) => /seedance-2-5(?!-flash)/i.test(row.modelName)) ||
+    sorted.find((row) => /seedance/i.test(row.modelName)) ||
+    sorted[0]
+  )
+}
+
+function pickInitialRow(
+  rows: LinkedRow[],
+  ctx: { initialChannelId?: string; initialGroup?: string; initialKeyword?: string },
+): LinkedRow | null {
+  if (!rows.length) return null
+  let pool = rows
+
+  const channelId = (ctx.initialChannelId || "").trim()
+  if (channelId) {
+    const matched = pool.filter((row) => String(row.channelId ?? "") === channelId)
+    if (matched.length) pool = matched
+  }
+
+  if (pool.some((row) => channelKeyOf(row) !== channelKeyOf(pool[0]))) {
+    const newToken = pool.filter((row) => row.channelName.toLowerCase() === "newtoken")
+    const targetKey = newToken.length ? channelKeyOf(newToken[0]) : channelKeyOf(pool[0])
+    pool = pool.filter((row) => channelKeyOf(row) === targetKey)
+  }
+
+  const group = (ctx.initialGroup || "").trim()
+  if (group) {
+    const matched = pool.filter((row) => row.groupName === group)
+    if (matched.length) pool = matched
+  }
+
+  if (pool.some((row) => row.groupName !== pool[0].groupName)) {
+    const targetGroup = preferredGroup(uniqueSorted(pool.map((row) => row.groupName)))
+    pool = pool.filter((row) => row.groupName === targetGroup)
+  }
+
+  const keyword = (ctx.initialKeyword || "").trim().toLowerCase()
+  if (keyword) {
+    const matched = pool.filter((row) => row.modelName.toLowerCase().includes(keyword))
+    if (matched.length) pool = matched
+  }
+
+  return preferredModel(pool)
+}
+
+function keepDisplayPrefs(next: FormState, prev: FormState): FormState {
+  const aspect = prev.aspect || "16:9"
+  const dims = dimensionsFor(next.resolution, aspect)
+  return {
+    ...next,
+    aspect,
+    width: String(dims.width),
+    height: String(dims.height),
+    fps: prev.fps || "24",
+    outputSeconds: prev.outputSeconds || "5",
+    inputSeconds: prev.inputSeconds || "5",
+  }
+}
+
 export function VideoTokenCalculatorDialog({
   open,
   onOpenChange,
   source,
+  initialChannelId,
+  initialGroup,
+  initialKeyword,
 }: CalculatorDialogProps) {
   const [form, setForm] = useState<FormState>(() => buildInitialState(source))
+  const [mode, setMode] = useState<"linked" | "preset">("linked")
+  const [catalog, setCatalog] = useState<LinkedRow[]>([])
+  const [catalogLoading, setCatalogLoading] = useState(false)
+  const [catalogError, setCatalogError] = useState<string | null>(null)
+  const [selectedChannel, setSelectedChannel] = useState("")
+  const [selectedGroup, setSelectedGroup] = useState("")
+  const [selectedModel, setSelectedModel] = useState("")
+  const autoLinkedRef = useRef(false)
 
   useEffect(() => {
-    if (open) setForm(buildInitialState(source))
+    if (!open) return
+    let cancelled = false
+    autoLinkedRef.current = false
+    setMode("linked")
+    setCatalogError(null)
+    setCatalogLoading(true)
+    setForm(buildInitialState(source))
+    if (source) {
+      setSelectedChannel(channelKeyOf(linkedRowOfSource(source)))
+      setSelectedGroup(source.groupName || "")
+      setSelectedModel(String(source.id ?? ""))
+    } else {
+      setSelectedChannel("")
+      setSelectedGroup("")
+      setSelectedModel("")
+    }
+
+    apiFetch<{ items: ApiCatalogRow[]; total: number }>(
+      "/ohlao/upstream-models?category=video&billing=token&limit=2000",
+    )
+      .then((res) => {
+        if (cancelled) return
+        setCatalog((res.items ?? []).map(linkedRowOf))
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setCatalog([])
+        setCatalogError(err instanceof Error ? err.message : "加载渠道 Token 视频模型失败")
+      })
+      .finally(() => {
+        if (!cancelled) setCatalogLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
   }, [open, source])
+
+  const linkedRows = useMemo(() => {
+    if (!source) return catalog
+    const extra = linkedRowOfSource(source)
+    const key = modelKeyOf(extra)
+    return catalog.some((row) => modelKeyOf(row) === key) ? catalog : [extra, ...catalog]
+  }, [catalog, source])
+
+  const channels = useMemo(() => {
+    const map = new Map<string, { key: string; name: string; count: number }>()
+    for (const row of linkedRows) {
+      const key = channelKeyOf(row)
+      const current = map.get(key)
+      if (current) current.count += 1
+      else map.set(key, { key, name: row.channelName, count: 1 })
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, "zh-CN"))
+  }, [linkedRows])
+
+  const groups = useMemo(() => {
+    const rows = linkedRows.filter((row) => channelKeyOf(row) === selectedChannel)
+    const map = new Map<string, number>()
+    for (const row of rows) {
+      map.set(row.groupName, (map.get(row.groupName) ?? 0) + 1)
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0], "zh-CN"))
+  }, [linkedRows, selectedChannel])
+
+  const models = useMemo(() => {
+    const rows = linkedRows.filter(
+      (row) =>
+        channelKeyOf(row) === selectedChannel &&
+        (!selectedGroup || row.groupName === selectedGroup),
+    )
+    const dedup = new Map<string, LinkedRow>()
+    for (const row of rows) {
+      const key = modelKeyOf(row)
+      if (!dedup.has(key)) dedup.set(key, row)
+    }
+    return Array.from(dedup.values()).sort((a, b) =>
+      a.modelName.localeCompare(b.modelName, "zh-CN"),
+    )
+  }, [linkedRows, selectedChannel, selectedGroup])
+
+  useEffect(() => {
+    if (!open || source || catalogLoading || autoLinkedRef.current || !linkedRows.length) return
+    autoLinkedRef.current = true
+    const row = pickInitialRow(linkedRows, {
+      initialChannelId,
+      initialGroup,
+      initialKeyword,
+    })
+    if (!row) return
+    setSelectedChannel(channelKeyOf(row))
+    setSelectedGroup(row.groupName)
+    setSelectedModel(modelKeyOf(row))
+    setForm((prev) => keepDisplayPrefs(buildInitialState(row), prev))
+  }, [open, source, catalogLoading, linkedRows, initialChannelId, initialGroup, initialKeyword])
 
   const currentRow =
     form.resolutions.find((item) => item.resolution === form.resolution) ??
@@ -175,12 +409,11 @@ export function VideoTokenCalculatorDialog({
     })
   }, [form.resolutions, form.aspect, discountNum, fpsNum, outputSecondsNum])
 
-  function applyDimension(resolution: VideoResolutionKey, aspect: VideoAspectRatioKey) {
-    const dims = dimensionsFor(resolution, aspect)
-    return { width: String(dims.width), height: String(dims.height) }
+  function applyLinkedRow(row: LinkedRow) {
+    setForm((prev) => keepDisplayPrefs(buildInitialState(row), prev))
   }
 
-  function handlePresetChange(presetId: string) {
+  function applyPreset(presetId: string) {
     const preset = OFFICIAL_PRESETS.find((item) => item.id === presetId)
     if (!preset) return
     const parsed = presetToQuote(preset)
@@ -189,20 +422,87 @@ export function VideoTokenCalculatorDialog({
       resolutions.find((item) => item.resolution === "720p") ??
       resolutions.find((item) => item.resolution === "1080p") ??
       resolutions[0]
-    const dims = dimensionsFor(first.resolution, "16:9")
-    setForm((prev) => ({
-      ...prev,
-      presetId: preset.id,
-      label: preset.label,
-      context: "官方基准价（Seedance 2.6 系列）",
-      resolutions,
-      resolution: first.resolution,
-      withVideo: false,
-      official: formatCompactNumber(first.officialWithoutVideo),
-      aspect: "16:9",
-      width: String(dims.width),
-      height: String(dims.height),
-    }))
+    setForm((prev) => {
+      const aspect = prev.aspect || "16:9"
+      const dims = dimensionsFor(first.resolution, aspect)
+      return {
+        ...prev,
+        presetId: preset.id,
+        label: preset.label,
+        context: `官方基准价 · ${preset.label}`,
+        resolutions,
+        resolution: first.resolution,
+        withVideo: false,
+        official: formatCompactNumber(first.officialWithoutVideo),
+        aspect,
+        width: String(dims.width),
+        height: String(dims.height),
+        discount: prev.discount || "3.5",
+      }
+    })
+  }
+
+  function selectChannel(nextChannel: string) {
+    setSelectedChannel(nextChannel)
+    const channelRows = linkedRows.filter((row) => channelKeyOf(row) === nextChannel)
+    const nextGroups = uniqueSorted(channelRows.map((row) => row.groupName))
+    const nextGroup =
+      nextGroups.find((name) => name === initialGroup) || preferredGroup(nextGroups)
+    setSelectedGroup(nextGroup)
+    const groupRows = channelRows.filter((row) => row.groupName === nextGroup)
+    const nextRow = preferredModel(groupRows)
+    if (nextRow) {
+      setSelectedModel(modelKeyOf(nextRow))
+      applyLinkedRow(nextRow)
+    } else {
+      setSelectedModel("")
+    }
+  }
+
+  function selectGroup(nextGroup: string) {
+    setSelectedGroup(nextGroup)
+    const groupRows = linkedRows.filter(
+      (row) =>
+        channelKeyOf(row) === selectedChannel &&
+        (!nextGroup || row.groupName === nextGroup),
+    )
+    const nextRow = preferredModel(groupRows)
+    if (nextRow) {
+      setSelectedModel(modelKeyOf(nextRow))
+      applyLinkedRow(nextRow)
+    } else {
+      setSelectedModel("")
+    }
+  }
+
+  function selectModel(nextModel: string) {
+    setSelectedModel(nextModel)
+    const row = linkedRows.find((item) => modelKeyOf(item) === nextModel)
+    if (row) applyLinkedRow(row)
+  }
+
+  function switchMode(nextMode: "linked" | "preset") {
+    if (nextMode === mode) return
+    setMode(nextMode)
+    if (nextMode === "preset") {
+      applyPreset(form.presetId === "source" ? OFFICIAL_PRESETS[0].id : form.presetId)
+      return
+    }
+    const current =
+      linkedRows.find((row) => modelKeyOf(row) === selectedModel) ||
+      linkedRows.find(
+        (row) =>
+          channelKeyOf(row) === selectedChannel && row.groupName === selectedGroup,
+      ) ||
+      pickInitialRow(linkedRows, { initialChannelId, initialGroup, initialKeyword })
+    if (current) {
+      setSelectedChannel(channelKeyOf(current))
+      setSelectedGroup(current.groupName)
+      setSelectedModel(modelKeyOf(current))
+      setForm((prev) => keepDisplayPrefs(buildInitialState(current), prev))
+    } else if (catalogError) {
+      setMode("preset")
+    }
   }
 
   function handleResolutionChange(resolution: VideoResolutionKey) {
@@ -267,53 +567,142 @@ export function VideoTokenCalculatorDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[1040px]">
+      <DialogContent className="sm:max-w-[1080px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Calculator className="h-5 w-5" />
             Token 转秒价计算器
           </DialogTitle>
           <DialogDescription>
-            按火山方舟官方公式把「元 / 百万 token」换算为按秒、按条价格：
+            直接关联我们的渠道 / 分组 / 模型，也可以切到官方预设价：
             <span className="font-medium text-foreground">
               tokens =（输入视频时长 + 输出时长）× 宽 × 高 × 帧率 / 1024
             </span>
-            ；NewToken 的官方原价 = 模型倍率 × 2，group_ratio 即为折扣。
+            ；NewToken 官方原价 = 模型倍率 × 2，group_ratio 即折扣。
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
-          <Badge variant="secondary">{source ? "来自模型行" : "通用计算器"}</Badge>
-          <span className="font-medium text-foreground">{form.context}</span>
-          {currentRow ? (
-            <span className="text-muted-foreground">
-              当前：{currentRow.label} · {form.aspect}
-            </span>
-          ) : null}
+        <div className="space-y-2 rounded-md border bg-muted/30 p-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-md border bg-background p-0.5 text-xs">
+              <button
+                type="button"
+                className={cn(
+                  "rounded px-2.5 py-1 font-medium transition-colors",
+                  mode === "linked"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => switchMode("linked")}
+              >
+                关联渠道/分组/模型
+              </button>
+              <button
+                type="button"
+                className={cn(
+                  "rounded px-2.5 py-1 font-medium transition-colors",
+                  mode === "preset"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => switchMode("preset")}
+              >
+                官方预设价（2.0–2.6）
+              </button>
+            </div>
+            {mode === "linked" ? (
+              <Badge variant="secondary" className="gap-1">
+                <Link2 className="h-3 w-3" />
+                {form.context}
+              </Badge>
+            ) : (
+              <Badge variant="secondary">官方基准价 · 折扣可调</Badge>
+            )}
+            {catalogLoading && mode === "linked" ? (
+              <span className="text-xs text-muted-foreground">加载渠道模型…</span>
+            ) : null}
+            {catalogError && mode === "linked" ? (
+              <span className="text-xs text-warning" title={catalogError}>
+                模型列表加载失败，可切到「官方预设价」或重开弹窗重试
+              </span>
+            ) : null}
+          </div>
+
+          {mode === "linked" ? (
+            <div className="grid gap-2 md:grid-cols-3">
+              <label className="grid gap-1 text-xs font-medium text-muted-foreground">
+                渠道
+                <select
+                  className="h-9 w-full rounded-md border bg-background px-2 text-sm font-normal text-foreground"
+                  value={selectedChannel}
+                  disabled={catalogLoading && !linkedRows.length}
+                  onChange={(event) => selectChannel(event.target.value)}
+                >
+                  {!selectedChannel ? <option value="">请选择渠道</option> : null}
+                  {channels.map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.name}（{item.count}）
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="grid gap-1 text-xs font-medium text-muted-foreground">
+                分组
+                <select
+                  className="h-9 w-full rounded-md border bg-background px-2 text-sm font-normal text-foreground"
+                  value={selectedGroup}
+                  disabled={!selectedChannel || (catalogLoading && !groups.length)}
+                  onChange={(event) => selectGroup(event.target.value)}
+                >
+                  {!selectedGroup ? <option value="">请选择分组</option> : null}
+                  {groups.map(([name, count]) => (
+                    <option key={name} value={name}>
+                      {name}（{count}）
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="grid gap-1 text-xs font-medium text-muted-foreground">
+                模型（仅 Token 视频）
+                <select
+                  className="h-9 w-full rounded-md border bg-background px-2 text-sm font-normal text-foreground"
+                  value={selectedModel}
+                  disabled={!selectedGroup || (catalogLoading && !models.length)}
+                  onChange={(event) => selectModel(event.target.value)}
+                >
+                  {!selectedModel ? <option value="">请选择模型</option> : null}
+                  {models.map((row) => (
+                    <option key={modelKeyOf(row)} value={modelKeyOf(row)}>
+                      {row.modelName}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          ) : (
+            <div className="grid gap-1.5 text-xs font-medium text-muted-foreground">
+              <label htmlFor="official-preset-select">官方型号预设</label>
+              <select
+                id="official-preset-select"
+                className="h-9 w-full rounded-md border bg-background px-2 text-sm font-normal text-foreground"
+                value={form.presetId}
+                onChange={(event) => applyPreset(event.target.value)}
+              >
+                {OFFICIAL_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+              <span className="font-normal text-[11px] text-muted-foreground">
+                {OFFICIAL_PRESETS.find((item) => item.id === form.presetId)?.note}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)]">
           <div className="space-y-3 rounded-md border p-3">
-            {!source ? (
-              <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
-                官方型号预设
-                <select
-                  className="h-9 w-full rounded-md border bg-background px-2 text-sm font-normal text-foreground"
-                  value={form.presetId}
-                  onChange={(event) => handlePresetChange(event.target.value)}
-                >
-                  {OFFICIAL_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="font-normal text-[11px] text-muted-foreground">
-                  {OFFICIAL_PRESETS.find((item) => item.id === form.presetId)?.note}
-                </span>
-              </label>
-            ) : null}
-
             <div className="grid grid-cols-2 gap-3">
               <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
                 官方单价（元 / 百万 token）
@@ -575,7 +964,21 @@ export function VideoTokenCalculatorDialog({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => setForm(buildInitialState(source))}
+                onClick={() => {
+                  if (mode === "linked" && selectedModel) {
+                    const row = linkedRows.find((item) => modelKeyOf(item) === selectedModel)
+                    if (row) {
+                      setForm((prev) => keepDisplayPrefs(buildInitialState(row), prev))
+                      return
+                    }
+                  }
+                  if (mode === "preset") {
+                    applyPreset(form.presetId === "source" ? OFFICIAL_PRESETS[0].id : form.presetId)
+                    return
+                  }
+                  autoLinkedRef.current = false
+                  setForm(buildInitialState(source))
+                }}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 重置

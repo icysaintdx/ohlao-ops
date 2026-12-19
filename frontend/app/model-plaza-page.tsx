@@ -328,6 +328,7 @@ function formulaLine(row: UpstreamModelRow): string {
 function calculatorSourceOf(row: UpstreamModelRow): VideoPricingSource {
   return {
     id: row.ID,
+    channelId: row.ChannelID,
     channelName: row.ChannelName,
     groupName: row.GroupName,
     modelName: row.ModelName,
@@ -719,6 +720,9 @@ export function ModelPlazaPage() {
         open={calculatorOpen}
         onOpenChange={setCalculatorOpen}
         source={calculatorSource}
+        initialChannelId={channelID}
+        initialGroup={group}
+        initialKeyword={keyword}
       />
     </div>
   )

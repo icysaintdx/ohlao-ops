@@ -178,4 +178,28 @@ describe("video token pricing", () => {
     expect(quote.discountZhe).toBe(10)
     expect(quote.resolutions[0].officialWithoutVideo).toBe(70)
   })
+
+  it("官方预设覆盖 Seedance 2.6 / 2.5 / 2.0 系列", () => {
+    const ids = OFFICIAL_PRESETS.map((item) => item.id)
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        "seedance-2.6",
+        "seedance-2.6-flash",
+        "seedance-2.5",
+        "seedance-2.5-flash",
+        "seedance-2.0",
+        "seedance-2.0-fast",
+        "seedance-2.0-mini",
+      ]),
+    )
+    const p25 = OFFICIAL_PRESETS.find((item) => item.id === "seedance-2.5")!
+    expect(p25.resolutions.map((row) => row.resolution)).toEqual([
+      "480p",
+      "720p",
+      "1080p",
+      "4k",
+    ])
+    expect(p25.resolutions.find((row) => row.resolution === "1080p")?.officialWithoutVideo).toBe(77)
+    expect(p25.resolutions.find((row) => row.resolution === "1080p")?.officialWithVideo).toBe(46)
+  })
 })

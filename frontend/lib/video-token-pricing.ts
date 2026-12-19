@@ -3,6 +3,7 @@ export type VideoAspectRatioKey = "16:9" | "9:16" | "4:3" | "3:4" | "1:1" | "21:
 
 export type VideoPricingSource = {
   id?: number | string
+  channelId?: number
   channelName?: string
   groupName?: string
   modelName?: string
@@ -146,6 +147,61 @@ export const OFFICIAL_PRESETS: VideoTokenPricingPreset[] = [
         officialWithVideo: 15,
         hasWithVideo: true,
       },
+    ],
+  },
+  {
+    id: "seedance-2.5",
+    label: "Seedance 2.5（官方基准）",
+    note: "官方价：480P/720P 70/42、1080P 77/46、4K 31/19（不含/含输入视频）",
+    baseOfficialPrice: 70,
+    resolutions: [
+      { resolution: "480p", label: "480P", officialWithoutVideo: 70, officialWithVideo: 42, hasWithVideo: true },
+      { resolution: "720p", label: "720P", officialWithoutVideo: 70, officialWithVideo: 42, hasWithVideo: true },
+      { resolution: "1080p", label: "1080P", officialWithoutVideo: 77, officialWithVideo: 46, hasWithVideo: true },
+      { resolution: "4k", label: "4K", officialWithoutVideo: 31, officialWithVideo: 19, hasWithVideo: true },
+    ],
+  },
+  {
+    id: "seedance-2.5-flash",
+    label: "Seedance 2.5 Flash（官方基准）",
+    note: "官方价：480P/720P 46/28、1080P 51/31（不含/含输入视频）",
+    baseOfficialPrice: 46,
+    resolutions: [
+      { resolution: "480p", label: "480P", officialWithoutVideo: 46, officialWithVideo: 28, hasWithVideo: true },
+      { resolution: "720p", label: "720P", officialWithoutVideo: 46, officialWithVideo: 28, hasWithVideo: true },
+      { resolution: "1080p", label: "1080P", officialWithoutVideo: 51, officialWithVideo: 31, hasWithVideo: true },
+    ],
+  },
+  {
+    id: "seedance-2.0",
+    label: "Seedance 2.0（官方基准）",
+    note: "官方价：480P/720P 46/28、1080P 51/31、4K 26/16（不含/含输入视频）",
+    baseOfficialPrice: 46,
+    resolutions: [
+      { resolution: "480p", label: "480P", officialWithoutVideo: 46, officialWithVideo: 28, hasWithVideo: true },
+      { resolution: "720p", label: "720P", officialWithoutVideo: 46, officialWithVideo: 28, hasWithVideo: true },
+      { resolution: "1080p", label: "1080P", officialWithoutVideo: 51, officialWithVideo: 31, hasWithVideo: true },
+      { resolution: "4k", label: "4K", officialWithoutVideo: 26, officialWithVideo: 16, hasWithVideo: true },
+    ],
+  },
+  {
+    id: "seedance-2.0-fast",
+    label: "Seedance 2.0 Fast（官方基准）",
+    note: "官方价：480P/720P 37/22（不含/含输入视频）",
+    baseOfficialPrice: 37,
+    resolutions: [
+      { resolution: "480p", label: "480P", officialWithoutVideo: 37, officialWithVideo: 22, hasWithVideo: true },
+      { resolution: "720p", label: "720P", officialWithoutVideo: 37, officialWithVideo: 22, hasWithVideo: true },
+    ],
+  },
+  {
+    id: "seedance-2.0-mini",
+    label: "Seedance 2.0 Mini（官方基准）",
+    note: "官方价：480P/720P 23/14（不含/含输入视频）",
+    baseOfficialPrice: 23,
+    resolutions: [
+      { resolution: "480p", label: "480P", officialWithoutVideo: 23, officialWithVideo: 14, hasWithVideo: true },
+      { resolution: "720p", label: "720P", officialWithoutVideo: 23, officialWithVideo: 14, hasWithVideo: true },
     ],
   },
 ]
