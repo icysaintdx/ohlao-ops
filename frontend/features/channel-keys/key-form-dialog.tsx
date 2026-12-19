@@ -91,7 +91,7 @@ export function ChannelKeyFormDialog({
                 id="ck-name"
                 value={form.name}
                 onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
-                placeholder="例如 ohlao-vip"
+                placeholder="例如 ops-vip"
               />
             </div>
             {channel?.type === "newapi" ? (
@@ -204,12 +204,13 @@ export function ChannelKeyFormDialog({
               </div>
               {!form.unlimited_quota ? (
                 <div className="space-y-1.5">
-                  <Label htmlFor="ck-quota">剩余额度</Label>
+                  <Label htmlFor="ck-quota">剩余额度（$ USD）</Label>
                   <Input
                     id="ck-quota"
+                    inputMode="decimal"
                     value={form.remain_quota}
                     onChange={(e) => setForm((prev) => ({ ...prev, remain_quota: e.target.value }))}
-                    placeholder="500000"
+                    placeholder="100"
                   />
                 </div>
               ) : null}

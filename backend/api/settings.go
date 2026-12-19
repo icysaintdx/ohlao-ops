@@ -116,8 +116,10 @@ func registerSettings(g *gin.RouterGroup, d *Deps) {
 	gs.POST("/proxy/test", func(c *gin.Context) { testProxy(c, d) })
 	gs.GET("/backup/status", func(c *gin.Context) { getSettingsBackupStatus(c, d) })
 	gs.GET("/accounting-source", func(c *gin.Context) { ohlaoAccountingSource(c, d) })
+	gs.GET("/accounting-source/preflight", func(c *gin.Context) { ohlaoAccountingSourcePreflight(c, d) })
 	gs.POST("/backup/create", func(c *gin.Context) { createSettingsBackup(c, d) })
 	gs.GET("/backup/download/:name", func(c *gin.Context) { downloadSettingsBackup(c, d) })
+	gs.POST("/self-update", func(c *gin.Context) { triggerSelfUpdate(c, d) })
 }
 
 func getSettingsConfig(c *gin.Context, d *Deps) {
@@ -176,6 +178,7 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 	}
 
 	cfg.App.Title = in.App.Title
+	cfg.App.ShowInstanceOverview = in.App.ShowInstanceOverview
 	cfg.App.NotificationPrefix = in.App.NotificationPrefix
 	cfg.App.RepoURL = in.App.RepoURL
 	cfg.App.LatestReleaseURL = in.App.LatestReleaseURL
@@ -507,7 +510,7 @@ func buildBackupLines(cfg *config.Config, backupDir string) []backupLineView {
 		{
 			Key:          "ops-self",
 			Name:         "OPS 自身数据备份",
-			Owner:        "OHLao Ops",
+			Owner:        "OPS",
 			Source:       "OPS PostgreSQL dump + config.yaml + manifest.json",
 			LocalPath:    backupDir,
 			RemotePrefix: remotePrefix,

@@ -43,7 +43,7 @@ import { money, relativeTime } from "@/lib/format"
 import { usePageCommands, type PageContextCommand } from "@/lib/page-context-actions"
 import { cn } from "@/lib/utils"
 
-export type KeyHubFilter = "all" | "invalid" | "arbitrage" | "inverted" | "unlinked" | "standby"
+export type KeyHubFilter = "all" | "linked" | "invalid" | "arbitrage" | "inverted" | "unlinked" | "standby"
 type HubFilter = KeyHubFilter
 type HubSort = "priority" | "cost_asc" | "balance_desc"
 
@@ -60,12 +60,12 @@ const HEALTH_META: Record<string, { label: string; cls: string; hint: string }> 
   removed: {
     label: "上游已删",
     cls: "border-danger/40 bg-danger/10 text-danger",
-    hint: "上游站点已移除该密钥，建议尽快停用或替换对应 Sub2API 账号，避免报错",
+    hint: "上游站点已移除该密钥，建议尽快停用或替换对应本站关联，避免报错",
   },
   disabled: {
     label: "已禁用/耗尽",
     cls: "border-danger/40 bg-danger/10 text-danger",
-    hint: "上游已停用或额度耗尽，请及时停用关联账号或补充渠道余额",
+    hint: "上游已停用或额度耗尽，请及时检查本站关联或补充渠道余额",
   },
   inverted: {
     label: "净毛利倒挂",
@@ -95,22 +95,32 @@ const FILTER_CONTEXT_HINT: Record<HubFilter, string> = {
   inverted: "仅显示净毛利倒挂或低于毛利红线的密钥，建议优先降权或移出",
   arbitrage: "仅显示尚未接入 Sub2API 的低价机会密钥，可核准入预备池自动补位",
   standby: "仅显示已核准加入 T1 自动补位预备池的合规密钥",
+  linked: "仅显示已绑定到我方 Sub2API 账号池的在用密钥",
   unlinked: "仅显示上游存在但尚未绑定到我方 Sub2API 的密钥",
 }
 
 export function KeyHubPanel({
   initialFilter,
+  initialSearch,
+  sub2Enabled = false,
+  newAPI = false,
+  onSupply,
   onOpenChannel,
 }: {
   initialFilter?: KeyHubFilter
+  sub2Enabled?: boolean
+  newAPI?: boolean
+  onSupply?: () => void
+  initialSearch?: string
   onOpenChannel: (channelID: number) => void
 }) {
   const [data, setData] = useState<OHLaoKeyHubOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [filter, setFilter] = useState<HubFilter>(initialFilter ?? "all")
+  const validFilter = newAPI && (initialFilter === "inverted" || initialFilter === "arbitrage") ? "all" : initialFilter
+  const [filter, setFilter] = useState<HubFilter>(validFilter ?? "all")
   const [sortBy, setSortBy] = useState<HubSort>("priority")
-  const [search, setSearch] = useState("")
+  const [search, setSearch] = useState(initialSearch ?? "")
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(15)
   const [syncingHub, setSyncingHub] = useState(false)
@@ -118,10 +128,16 @@ export function KeyHubPanel({
   const [togglingStandbyKey, setTogglingStandbyKey] = useState<string | null>(null)
 
   useEffect(() => {
-    if (initialFilter) {
-      setFilter(initialFilter)
+    if (validFilter) {
+      setFilter(validFilter)
     }
-  }, [initialFilter])
+  }, [validFilter])
+
+  useEffect(() => {
+    if (initialSearch != null) {
+      setSearch(initialSearch)
+    }
+  }, [initialSearch])
 
   const loadHub = useCallback(async () => {
     setLoading(true)
@@ -159,6 +175,7 @@ export function KeyHubPanel({
   }, [loadHub])
 
   const handleSyncAllModels = useCallback(async () => {
+    if (!sub2Enabled) return
     setSyncingModels(true)
     try {
       const res = await apiFetch<OHLaoModelSyncResult>("/ohlao/key-hub/sync-models", {
@@ -171,7 +188,7 @@ export function KeyHubPanel({
     } finally {
       setSyncingModels(false)
     }
-  }, [])
+  }, [sub2Enabled])
 
   const applyStandbyOptimistic = useCallback((channelID: number, upstreamKeyID: number, next: boolean) => {
     setData((prev) => {
@@ -197,6 +214,7 @@ export function KeyHubPanel({
 
   const handleToggleStandby = useCallback(
     async (item: OHLaoKeyHubItem, forcedNext?: boolean, allowUndo = true) => {
+      if (!sub2Enabled) return
       const key = `${item.channel_id}:${item.upstream_key_id}`
       const prevApproved = item.standby_approved
       const next = forcedNext ?? !prevApproved
@@ -232,7 +250,7 @@ export function KeyHubPanel({
         setTogglingStandbyKey(null)
       }
     },
-    [applyStandbyOptimistic],
+    [applyStandbyOptimistic, sub2Enabled],
   )
 
   const pageCommands = useMemo<PageContextCommand[]>(
@@ -280,13 +298,16 @@ export function KeyHubPanel({
     ],
     [handleSyncAllModels, handleSyncHub],
   )
-  usePageCommands("key-hub", pageCommands)
+  usePageCommands("key-hub", newAPI ? pageCommands.filter(cmd => ["key-hub-sync", "key-hub-filter-invalid"].includes(cmd.id)) : pageCommands)
 
   const filteredItems = useMemo(() => {
     const items = data?.items ?? []
     const kw = search.trim().toLowerCase()
     const filtered = items.filter((item) => {
       switch (filter) {
+        case "linked":
+          if (((newAPI ? item.linked_channel_ids : item.linked_account_ids)?.length ?? 0) === 0) return false
+          break
         case "invalid":
           if (item.health_flag !== "removed" && item.health_flag !== "disabled") return false
           break
@@ -297,7 +318,7 @@ export function KeyHubPanel({
           if (item.health_flag !== "inverted" && item.health_flag !== "thin_margin") return false
           break
         case "unlinked":
-          if ((item.linked_account_ids?.length ?? 0) > 0) return false
+          if (((newAPI ? item.linked_channel_ids : item.linked_account_ids)?.length ?? 0) > 0) return false
           break
         case "standby":
           if (!item.standby_approved) return false
@@ -305,7 +326,8 @@ export function KeyHubPanel({
       }
       if (!kw) return true
       const hay = `${item.channel_name} ${item.key_name} ${item.upstream_group} ${item.inferred_platform} ${item.key_masked} ${(item.capability_tags ?? []).join(" ")}`.toLowerCase()
-      return hay.includes(kw)
+      const terms = kw.split(/\s+/).filter(Boolean)
+      return terms.every((term) => hay.includes(term))
     })
 
     return filtered.slice().sort((a, b) => {
@@ -366,22 +388,45 @@ export function KeyHubPanel({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-        <KpiMetricCard label="全网纳管密钥" value={s.total_keys} hint={`${s.channel_count} 个监控渠道`} icon={<Layers className="size-3.5" />} />
-        <KpiMetricCard label="已接入 Sub2API" value={s.linked_keys} hint={`未接入 ${s.unlinked_keys}`} icon={<CheckCircle2 className="size-3.5 text-success" />} />
+      <div className={cn("grid grid-cols-2 gap-2.5", newAPI ? "lg:grid-cols-4" : "sm:grid-cols-3 lg:grid-cols-6")}>
+        <KpiMetricCard
+          label={newAPI ? "本站纳管密钥" : "全网纳管密钥"}
+          value={s.total_keys}
+          hint={`${s.channel_count} 个监控渠道`}
+          icon={<Layers className="size-3.5" />}
+          title="点击查看全部纳管密钥"
+          active={filter === "all"}
+          onClick={() => setFilter("all")}
+        />
+        <KpiMetricCard
+          label={newAPI ? "已接入 NewAPI" : "已接入 Sub2API"}
+          value={s.linked_keys}
+          hint={`未接入 ${s.unlinked_keys}`}
+          icon={<CheckCircle2 className="size-3.5 text-success" />}
+          title="点击筛选已接入本站的密钥"
+          active={filter === "linked"}
+          onClick={() => setFilter((prev) => (prev === "linked" ? "all" : "linked"))}
+        />
         <KpiMetricCard
           label="已删 / 失效"
           value={s.invalid_keys}
           tone={s.invalid_keys > 0 ? "danger" : "default"}
           hint="上游移除或停用"
           icon={<AlertTriangle className="size-3.5 text-danger" />}
+          title="点击筛选上游已删除或停用的失效密钥"
+          active={filter === "invalid"}
+          onClick={() => setFilter((prev) => (prev === "invalid" ? "all" : "invalid"))}
         />
+        {!newAPI && <>
         <KpiMetricCard
           label="倒挂 / 薄利"
           value={s.inverted_keys}
           tone={s.inverted_keys > 0 ? "warning" : "default"}
           hint="低于净毛利红线"
           icon={<Coins className="size-3.5 text-warning" />}
+          title="点击筛选净毛利倒挂或薄利密钥"
+          active={filter === "inverted"}
+          onClick={() => setFilter((prev) => (prev === "inverted" ? "all" : "inverted"))}
         />
         <KpiMetricCard
           label="低价机会池"
@@ -389,38 +434,45 @@ export function KeyHubPanel({
           tone={s.arbitrage_keys > 0 ? "success" : "default"}
           hint="可替代贵号/补单点"
           icon={<Sparkles className="size-3.5 text-success" />}
+          title="点击筛选低价未接入机会密钥"
+          active={filter === "arbitrage"}
+          onClick={() => setFilter((prev) => (prev === "arbitrage" ? "all" : "arbitrage"))}
         />
+        </>}
         <KpiMetricCard
-          label="预备池已核准"
+          label={newAPI ? "已接入备用" : "预备池已核准"}
           value={s.standby_approved}
           tone="brand"
-          hint="T1 缺号自动补位"
+          hint={newAPI ? "等待销售组审批放量" : "T1 缺号自动补位"}
           icon={<ShieldCheck className="size-3.5 text-brand" />}
+          title="点击筛选已核准预备池密钥"
+          active={filter === "standby"}
+          onClick={() => setFilter((prev) => (prev === "standby" ? "all" : "standby"))}
         />
       </div>
 
       <Card className="ops-surface rounded-[var(--ui-panel-radius)] border shadow-none">
         <CardHeader className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="space-y-0.5">
-            <CardTitle className="text-sm font-semibold">全网上游密钥统一资产池</CardTitle>
+            <CardTitle className="text-sm font-semibold">{newAPI ? "NewAPI 上游密钥" : "全网上游密钥统一资产池"}</CardTitle>
             <p className="text-xs text-muted-foreground">
               {data?.synced_at
-                ? `上次全网快照：${relativeTime(data.synced_at)} · ${FILTER_CONTEXT_HINT[filter]}`
-                : "尚未执行首次全网快照，点击右侧按钮拉取全部监控渠道密钥并自动识别增/删/改价"}
+                ? `上次本站快照：${relativeTime(data.synced_at)} · ${newAPI ? "按本站渠道及销售组核对" : FILTER_CONTEXT_HINT[filter]}`
+                : "尚未采集本站快照，点击同步按钮拉取本站监控渠道的密钥"}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button
+            {newAPI ? <Button size="sm" variant="outline" onClick={onSupply}>销售组与备用审批</Button> : <Button
               type="button"
               variant="outline"
               size="sm"
               className="h-8 gap-1.5 rounded-[var(--ui-radius)]"
-              disabled={syncingModels}
+              disabled={!sub2Enabled || syncingModels}
               onClick={() => void handleSyncAllModels()}
             >
               <RefreshCw className={cn("size-3.5", syncingModels && "animate-spin")} />
               同步全站 /v1/models
-            </Button>
+            </Button>}
             <Button
               type="button"
               size="sm"
@@ -429,7 +481,7 @@ export function KeyHubPanel({
               onClick={() => void handleSyncHub()}
             >
               <RefreshCw className={cn("size-3.5", syncingHub && "animate-spin")} />
-              同步全网密钥与 Diff
+              {newAPI ? "同步本站密钥" : "同步全网密钥与 Diff"}
             </Button>
           </div>
         </CardHeader>
@@ -437,7 +489,7 @@ export function KeyHubPanel({
         <CardContent className="space-y-3 px-4 pb-4 pt-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              {pills.map((pill) => {
+              {pills.filter(pill => !newAPI || (pill.id !== "inverted" && pill.id !== "arbitrage")).map((pill) => {
                 const active = filter === pill.id
                 return (
                   <button
@@ -480,16 +532,16 @@ export function KeyHubPanel({
           {filteredItems.length === 0 ? (
             <EmptyState
               compact
-              title={s.total_keys === 0 ? "尚未采集全网密钥快照" : "当前筛选条件下无匹配密钥"}
+              title={s.total_keys === 0 ? "本站暂无密钥快照" : "当前筛选条件下无匹配密钥"}
               description={
                 s.total_keys === 0
-                  ? "点击上方「同步全网密钥与 Diff」，OPS 会并发拉取所有监控渠道密钥并自动识别失效、倒挂和低价机会。"
+                  ? newAPI ? "先在渠道管理添加本站上游，再同步密钥。已接入的渠道和销售组会显示在这里。" : "点击上方「同步全网密钥与 Diff」，OPS 会并发拉取所有监控渠道密钥并自动识别失效、倒挂和低价机会。"
                   : "尝试切换上方状态胶囊或清空搜索关键词。"
               }
               action={
                 s.total_keys === 0 ? (
                   <Button type="button" size="sm" onClick={() => void handleSyncHub()} disabled={syncingHub}>
-                    立即扫描全网密钥
+                    立即扫描本站密钥
                   </Button>
                 ) : (filter !== "all" || search.trim() !== "") ? (
                   <Button
@@ -525,7 +577,7 @@ export function KeyHubPanel({
                     <TableHead>平台 / 能力标签</TableHead>
                     <TableHead className="text-right">折后 / 标称成本</TableHead>
                     <TableHead>健康态</TableHead>
-                    <TableHead>Sub2API 关联</TableHead>
+                    <TableHead>{newAPI ? "NewAPI 渠道 / 销售组" : "Sub2API 关联"}</TableHead>
                     <TableHead className="text-right">快捷管控</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -591,7 +643,9 @@ export function KeyHubPanel({
                           </span>
                         </TableCell>
                         <TableCell className="align-middle text-sm tabular-nums">
-                          {(item.linked_account_ids?.length ?? 0) > 0 ? (
+                          {newAPI ? (
+                            <span>{item.linked_channel_ids?.map(id => `#${id}`).join("、") || "未接入"} {item.sales_groups?.join("、")}</span>
+                          ) : (item.linked_account_ids?.length ?? 0) > 0 ? (
                             <div
                               className="truncate font-medium text-foreground"
                               title={`${item.linked_account_ids.length} 账号 · ${item.linked_group_ids?.length ?? 0} 分组`}
@@ -604,16 +658,16 @@ export function KeyHubPanel({
                         </TableCell>
                         <TableCell className="text-right align-middle">
                           <div className="flex items-center justify-end gap-1.5">
-                            <Button
+                            {newAPI ? <Button size="sm" variant="outline" onClick={onSupply}>{item.standby_ready ? "备用审批" : "接入销售组"}</Button> : <Button
                               type="button"
                               size="sm"
                               variant={item.standby_approved ? "default" : "outline"}
                               className="h-8 rounded-[var(--ui-radius)] px-2.5 text-xs"
-                              disabled={togglingStandbyKey === busyKey}
+                              disabled={!sub2Enabled || togglingStandbyKey === busyKey}
                               onClick={() => void handleToggleStandby(item)}
                             >
                               {item.standby_approved ? "已入预备池" : "设为预备"}
-                            </Button>
+                            </Button>}
                             <Button
                               type="button"
                               size="sm"

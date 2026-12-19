@@ -90,6 +90,11 @@ const sampleOverview: SecurityOverviewResponse = {
       plain_explain: '有外部脚本正在用字典尝试碰撞管理员与用户登录密码。',
       action_guide: '建议复制右侧 Nginx deny 命令在网关层拉黑来源 IP。',
       target: '198.51.100.20',
+      target_accounts: ['admin@sub2api.local (不存在 ×120)'],
+      source_ips: ['198.51.100.20 (×120)'],
+      sample_path: '/api/v1/auth/login',
+      sample_user_agent: 'Go-http-client/2.0',
+      nginx_deny_snippet: 'deny 198.51.100.20;',
       metric_value: 120,
       threshold: 60,
       occurrence_count: 3,
@@ -110,6 +115,7 @@ const sampleOverview: SecurityOverviewResponse = {
       ops_blocked: false,
       risk_level: 'high',
       reasons: ['登录连续失败 120 次'],
+      known_audit_users: ['vip@example.com (#772)'],
       plain_hint: '高频 401 爆破',
       nginx_deny_snippet: 'deny 198.51.100.20;',
       last_seen_at: '2026-12-01T17:30:00Z',
@@ -156,6 +162,7 @@ const sampleOverview: SecurityOverviewResponse = {
 
 let mockedOverview: SecurityOverviewResponse = sampleOverview
 let mockIsMainInstance = true
+let lastRequestedWindow = ''
 
 vi.mock('@/lib/ops-workspace-context', () => ({
   useOpsWorkspace: () => ({
@@ -166,15 +173,18 @@ vi.mock('@/lib/ops-workspace-context', () => ({
 }))
 
 vi.mock('@/lib/queries', () => ({
-  useOHLaoSecurityOverview: () => ({
-    data: mockedOverview,
-    loading: false,
-    fetching: false,
-    error: null,
-    refetch: vi.fn(),
-    forceRefetch: vi.fn().mockResolvedValue(undefined),
-    setData: vi.fn(),
-  }),
+  useOHLaoSecurityOverview: (window = '24h') => {
+    lastRequestedWindow = window
+    return {
+      data: mockedOverview,
+      loading: false,
+      fetching: false,
+      error: null,
+      refetch: vi.fn(),
+      forceRefetch: vi.fn().mockResolvedValue(undefined),
+      setData: vi.fn(),
+    }
+  },
 }))
 
 describe('SecurityPage', () => {
@@ -192,6 +202,12 @@ describe('SecurityPage', () => {
     )
 
     expect(screen.getByText('实时安全防护与威胁响应中心')).toBeInTheDocument()
+    expect(lastRequestedWindow).toBe('24h')
+    expect(screen.getByRole('button', { name: '7 天' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '30 天' })).toBeInTheDocument()
+    expect(screen.getByText('目标: admin@sub2api.local (不存在 ×120)')).toBeInTheDocument()
+    expect(screen.getByText('接口: /api/v1/auth/login')).toBeInTheDocument()
+    expect(screen.getByText('客户端: Go-http-client/2.0')).toBeInTheDocument()
     const criticalDefenseCard = screen.getByRole('button', { name: /字典爆破/ })
     expect(criticalDefenseCard).toHaveClass('ops-card-breathe-danger')
     const healthyDefenseCard = screen.getByRole('button', { name: /CC 刷量防护/ })
@@ -207,6 +223,7 @@ describe('SecurityPage', () => {
     fireEvent.mouseDown(screen.getByRole('tab', { name: /可疑攻击 IP 榜/ }))
     fireEvent.click(screen.getByRole('tab', { name: /可疑攻击 IP 榜/ }))
     expect(screen.getByText('deny 198.51.100.20;')).toBeInTheDocument()
+    expect(screen.getByText('关联活跃用户: vip@example.com (#772)')).toBeInTheDocument()
 
     // 切到新手体检与 Sub2API 白话百科
     fireEvent.mouseDown(screen.getByRole('tab', { name: /新手体检与 Sub2API 白话百科/ }))

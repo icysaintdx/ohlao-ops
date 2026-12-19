@@ -3,6 +3,7 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,17 +23,40 @@ import (
 
 // Service 监控扫描服务。
 type Service struct {
-	channels      *storage.Channels
-	announcements *storage.UpstreamAnnouncements
-	rates         *storage.Rates
-	monitorLogs   *storage.MonitorLogs
-	channelSvc    *channel.Service
-	dispatcher    *notify.Dispatcher
-	log           *slog.Logger
-	concurrency   atomic.Int32
-	balanceScanMu sync.Mutex
-	rateScanMu    sync.Mutex
-	channelLocks  sync.Map
+	channels          *storage.Channels
+	announcements     *storage.UpstreamAnnouncements
+	rates             *storage.Rates
+	monitorLogs       *storage.MonitorLogs
+	channelSvc        *channel.Service
+	dispatcher        *notify.Dispatcher
+	log               *slog.Logger
+	concurrency       atomic.Int32
+	balanceScanMu     sync.Mutex
+	rateScanMu        sync.Mutex
+	channelLocks      sync.Map
+	transientFailures sync.Map // map[string]int (key: "job:channelID")
+}
+
+func (s *Service) recordChannelFailure(job string, channelID uint, err error) bool {
+	key := fmt.Sprintf("%s:%d", job, channelID)
+	if !connector.IsTransientError(err) && !connector.IsRateLimitError(err) {
+		s.transientFailures.Delete(key)
+		return true
+	}
+	prev := 0
+	if raw, ok := s.transientFailures.Load(key); ok {
+		if n, ok := raw.(int); ok {
+			prev = n
+		}
+	}
+	next := prev + 1
+	s.transientFailures.Store(key, next)
+	// 单次瞬时网络抖动或 429 限流不立即标红发告警，连续 >=2 次失败再升级为真实异常。
+	return next >= 2
+}
+
+func (s *Service) clearChannelFailure(job string, channelID uint) {
+	s.transientFailures.Delete(fmt.Sprintf("%s:%d", job, channelID))
 }
 
 func NewService(
@@ -153,7 +177,9 @@ func (s *Service) captureDailyReconciliation(ctx context.Context, c *storage.Cha
 	if ledgerGetter, ok := conn.(connector.RechargeLedgerGetter); ok && end.Format("2006-01-02") == time.Now().In(loc).Format("2006-01-02") {
 		ledger, err := ledgerGetter.GetRechargeLedger(ctx, resolved, session)
 		if err != nil {
-			upstreamErr = fmt.Errorf("collect recharge ledger: %w", err)
+			if !connector.IsUnsupportedError(err) {
+				upstreamErr = fmt.Errorf("collect recharge ledger: %w", err)
+			}
 		} else if ledger != nil {
 			if err := s.captureDailyRechargeEvidence(c, ledger, end.Format("2006-01-02")); err != nil {
 				upstreamErr = err
@@ -172,6 +198,17 @@ func (s *Service) captureDailyReconciliation(ctx context.Context, c *storage.Cha
 		}
 		if result == nil {
 			return fmt.Errorf("empty daily cost history response")
+		}
+		existingDaily, dailyErr := s.rates.FindChannelCostDaily(c.ID, previousDate)
+		if dailyErr != nil {
+			return dailyErr
+		}
+		if existingDaily != nil && existingDaily.Cost >= 0.01 && result.Cost <= 0.0000001 {
+			return errors.Join(upstreamErr, fmt.Errorf("上游返回零消费，与本地已记录日成本不一致（本地 %.6f），保留本地账目", existingDaily.Cost))
+		}
+		todayLabel := time.Now().In(loc).Format("2006-01-02")
+		if previousDate < todayLabel && existingDaily != nil && existingDaily.Cost >= 1.0 && result.Cost > 0 && result.Cost < existingDaily.Cost*0.9 && existingDaily.Cost-result.Cost >= 1.0 {
+			return errors.Join(upstreamErr, fmt.Errorf("上游返回成本（%.4f）显著低于本地已记录日成本（%.4f），疑似上游已清理历史日志，保留本地账目", result.Cost, existingDaily.Cost))
 		}
 		err = s.rates.UpsertChannelCostDaily(&storage.ChannelCostDaily{
 			ChannelID: c.ID, CostDate: previousDate, Cost: result.Cost,
@@ -234,7 +271,7 @@ func (s *Service) captureDailyReconciliation(ctx context.Context, c *storage.Cha
 		err := collector.CollectUsageRecordsForRange(collectCtx, resolved, session, start, end, func(page []connector.UsageRecord) error {
 			records := make([]storage.UsageRecordInput, 0, len(page))
 			for _, record := range page {
-				records = append(records, storage.UsageRecordInput{UpstreamUsageID: record.UpstreamID, APIKeyID: record.APIKeyID, OccurredAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: record.Cost})
+				records = append(records, storage.UsageRecordInput{UpstreamUsageID: record.UpstreamID, RequestID: record.RequestID, Model: record.Model, APIKeyID: record.APIKeyID, OccurredAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: record.Cost})
 			}
 			_, err := s.rates.CaptureChannelUsageRecords(c.ID, previousDate, records, time.Now())
 			return err
@@ -364,11 +401,16 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 		FinishedAt:   finished,
 	})
 	if err != nil {
-		_ = s.channels.SetLastError(c.ID, err.Error())
 		progress.Fail(ctx, progress.StageBalance, err.Error())
-		s.notifyError(ctx, c, storage.EventMonitorFailed, "余额采集失败", err)
+		if s.recordChannelFailure("balance", c.ID, err) {
+			_ = s.channels.SetLastError(c.ID, err.Error())
+			s.notifyError(ctx, c, storage.EventMonitorFailed, "余额采集失败", err)
+		} else if s.log != nil {
+			s.log.Info("balance transient failure debounced (1st occurrence)", "channel", c.Name, "err", err)
+		}
 		return err
 	}
+	s.clearChannelFailure("balance", c.ID)
 
 	sampledAt := res.SampledAt
 	if sampledAt.IsZero() {
@@ -387,6 +429,16 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 	if err := s.channels.UpdateBalance(c.ID, res.Balance, &sampledAt, c.LastError); err != nil {
 		_ = s.channels.SetLastError(c.ID, err.Error())
 		return err
+	}
+	detailJSON := ""
+	if res.Detail != nil {
+		if encoded, err := json.Marshal(res.Detail); err == nil {
+			detailJSON = string(encoded)
+		}
+	}
+	if detailJSON != c.LastBalanceDetail {
+		_ = s.channels.UpdateBalanceDetail(c.ID, detailJSON)
+		c.LastBalanceDetail = detailJSON
 	}
 	if res.TotalRecharged != nil && *res.TotalRecharged >= 0 && !math.IsNaN(*res.TotalRecharged) && !math.IsInf(*res.TotalRecharged, 0) {
 		bal := res.Balance
@@ -410,6 +462,15 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 	progress.Start(ctx, progress.StageCost, "拉取消费…")
 	costRes, err := conn.GetCosts(ctx, resolved, session)
 	if err != nil {
+		if errors.Is(err, connector.ErrUnsupported) {
+			if err := s.channels.SetLastError(c.ID, ""); err != nil {
+				return err
+			}
+			progress.OK(ctx, progress.StageCost, "上游未提供消费明细，已跳过")
+			s.handleBalanceAlertState(ctx, c, res.Balance)
+			s.checkBalanceBurnRate(ctx, c, res.Balance, sampledAt)
+			return nil
+		}
 		_ = s.channels.SetLastError(c.ID, err.Error())
 		progress.Fail(ctx, progress.StageCost, err.Error())
 		s.notifyError(ctx, c, storage.EventMonitorFailed, "消费采集失败", err)
@@ -620,16 +681,6 @@ func (s *Service) checkBalanceBurnRate(ctx context.Context, c *storage.Channel, 
 	})
 }
 
-func monitorCostDayRange(t time.Time) (time.Time, time.Time) {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		loc = time.FixedZone("Asia/Shanghai", 8*60*60)
-	}
-	inLoc := t.In(loc)
-	start := time.Date(inLoc.Year(), inLoc.Month(), inLoc.Day(), 0, 0, 0, 0, loc)
-	return start, start.AddDate(0, 0, 1)
-}
-
 // RefreshRates 单个渠道倍率刷新，可被 API 手动触发。
 func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	if c != nil && c.Type == storage.ChannelTypeKunzai {
@@ -662,9 +713,14 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 			FinishedAt:   finished,
 		})
 		progress.Fail(ctx, progress.StageRates, err.Error())
-		s.notifyError(ctx, c, storage.EventMonitorFailed, "倍率采集失败", err)
+		if s.recordChannelFailure("rates", c.ID, err) {
+			s.notifyError(ctx, c, storage.EventMonitorFailed, "倍率采集失败", err)
+		} else if s.log != nil {
+			s.log.Info("rates transient failure debounced (1st occurrence)", "channel", c.Name, "err", err)
+		}
 		return err
 	}
+	s.clearChannelFailure("rates", c.ID)
 	results := rateCollection.Items
 
 	now := time.Now()
@@ -705,7 +761,7 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	if s.dispatcher != nil && len(structure.Added)+len(structure.Removed) > 0 {
 		_ = s.dispatcher.DispatchRateStructureBatch(ctx, c, structure)
 	}
-	if err := s.syncAnnouncements(ctx, c, resolved, conn, session); err != nil {
+	if err := s.syncAnnouncements(ctx, c, resolved, conn, session); err != nil && !connector.IsUnsupportedError(err) {
 		s.log.Warn("sync announcements failed", "channel", c.Name, "err", err)
 	}
 	progress.OK(ctx, progress.StageRates, fmt.Sprintf("拉到 %d 个分组", len(results)),

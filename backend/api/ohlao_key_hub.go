@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,10 +20,12 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/bejix/upstream-ops/backend/sub2api"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
 type ohlaoKeyHubItem struct {
+	newAPIKeyLink
 	ID                  uint      `json:"id"`
 	ChannelID           uint      `json:"channel_id"`
 	ChannelName         string    `json:"channel_name"`
@@ -82,8 +85,12 @@ type ohlaoKeyHubSyncResult struct {
 // SyncOHLaoUpstreamKeyHub refreshes the cross-channel key inventory snapshot,
 // performs fail-safe added/removed/disabled diffing, and triggers T0 stop-loss on confirmed invalid keys.
 func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResult, error) {
-	autopilotMutationMu.Lock()
-	defer autopilotMutationMu.Unlock()
+	return syncUpstreamKeyInventory(ctx, d, contextOwner(ctx) == "main")
+}
+
+// Background policy execution and an explicit Sub2API operator may act on
+// linked accounts. NewAPI inventory never loads the Sub2API writer or policy.
+func syncUpstreamKeyInventory(ctx context.Context, d *Deps, allowActions bool) (ohlaoKeyHubSyncResult, error) {
 	now := time.Now()
 	res := ohlaoKeyHubSyncResult{
 		Warnings: []string{},
@@ -92,45 +99,24 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 	if d == nil || d.DB == nil || d.Channels == nil || d.ChannelSvc == nil {
 		return res, errors.New("key hub dependencies unavailable")
 	}
-	allChannels, err := d.Channels.ListMonitorEnabled()
+	allChannels, err := d.Channels.ForInstance(contextOwner(ctx)).ListMonitorEnabled()
 	if err != nil {
 		return res, err
 	}
 	channels := make([]storage.Channel, 0, len(allChannels))
+	latestBalances := make(map[uint]*float64, len(allChannels))
 	for _, ch := range allChannels {
-		if ch.Type == storage.ChannelTypeWeixiang || ch.Type == storage.ChannelTypeKunzai {
+		if ch.Type == storage.ChannelTypeWeixiang || ch.Type == storage.ChannelTypeOllama || ch.Type == storage.ChannelTypeKunzai {
 			continue
 		}
 		channels = append(channels, ch)
+		if ch.LastBalance != nil {
+			v := *ch.LastBalance
+			latestBalances[ch.ID] = &v
+		}
 	}
 	if len(channels) == 0 {
 		return res, nil
-	}
-
-	policy := loadOHLaoAutopilotPolicy(ctx, d.DB)
-	canAutoStop := policy.Enabled && !sub2api.WriteDisabled() &&
-		(policy.Mode == autopilotModeStopLoss || policy.Mode == autopilotModeFull) &&
-		policy.AutoDisableInvalidKeys
-	writer := newSub2APIWriter()
-
-	// Load latest balances per channel.
-	latestBalances := map[uint]*float64{}
-	var balRows []struct {
-		ChannelID uint
-		Balance   float64
-	}
-	_ = d.DB.WithContext(ctx).Raw(`
-		select b.channel_id, b.balance
-		from balance_snapshots b
-		join (
-			select channel_id, max(id) as max_id
-			from balance_snapshots
-			group by channel_id
-		) latest on latest.max_id = b.id
-	`).Scan(&balRows).Error
-	for _, br := range balRows {
-		v := br.Balance
-		latestBalances[br.ChannelID] = &v
 	}
 
 	// Load Sub2API accounts & active groups once for cross-channel matching.
@@ -142,11 +128,15 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 		SellRate    float64
 	}{}
 	groupSellByID := map[int64]float64{}
-	if subDB, dbErr := openSub2DB(ctx); dbErr == nil {
-		if loaded, lErr := loadChannelKeyAccountRows(ctx, subDB); lErr == nil {
-			accountRows = loaded
-		}
-		if gRows, gErr := subDB.QueryContext(ctx, `
+	var supplyPrices map[int64]supplyPricing
+	var margins map[int64]float64
+	if contextOwner(ctx) == "main" {
+		if subDB, dbErr := openSub2DB(ctx); dbErr == nil {
+			supplyPrices, margins = loadSupplyPriceBook(ctx, d.DB, subDB, loadOHLaoAutopilotPolicy(ctx, d.DB))
+			if loaded, lErr := loadChannelKeyAccountRows(ctx, subDB); lErr == nil {
+				accountRows = loaded
+			}
+			if gRows, gErr := subDB.QueryContext(ctx, `
 			select g.id, coalesce(g.name,''), coalesce(g.platform,''), coalesce(g.rate_multiplier,0), coalesce(g.description,'')
 			from groups g
 			where g.deleted_at is null
@@ -162,26 +152,27 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 			      and a.schedulable = true
 			  )
 		`); gErr == nil {
-			for gRows.Next() {
-				var gid int64
-				var name, plat, desc string
-				var rate float64
-				if gRows.Scan(&gid, &name, &plat, &rate, &desc) == nil {
-					p := strings.ToLower(strings.TrimSpace(plat))
-					activeGroupsByPlatform[p] = append(activeGroupsByPlatform[p], struct {
-						ID          int64
-						Name        string
-						Description string
-						SellRate    float64
-					}{ID: gid, Name: name, Description: desc, SellRate: rate})
-					groupSellByID[gid] = rate
+				for gRows.Next() {
+					var gid int64
+					var name, plat, desc string
+					var rate float64
+					if gRows.Scan(&gid, &name, &plat, &rate, &desc) == nil {
+						p := strings.ToLower(strings.TrimSpace(plat))
+						activeGroupsByPlatform[p] = append(activeGroupsByPlatform[p], struct {
+							ID          int64
+							Name        string
+							Description string
+							SellRate    float64
+						}{ID: gid, Name: name, Description: desc, SellRate: rate})
+						groupSellByID[gid] = rate
+					}
 				}
+				gRows.Close()
 			}
-			gRows.Close()
 		}
-	}
 
-	// Fetch upstream keys concurrently respecting monitor batch concurrency.
+	}
+	// Fetch upstream keys concurrently OUTSIDE autopilotMutationMu (20s per channel so 429 backoff has room).
 	type fetchOut struct {
 		keys       []connector.APIKey
 		costFactor float64
@@ -190,7 +181,7 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 	fetched := make(map[uint]fetchOut, len(channels))
 	var fetchMu sync.Mutex
 	runChannelBatch(ctx, d, channels, func(ch storage.Channel) {
-		chCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		chCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		keys, kErr := listAllChannelAPIKeys(chCtx, d, ch.ID)
 		factor := 1.0
@@ -202,12 +193,41 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 		fetchMu.Unlock()
 	})
 
+	// Enter mutation critical section only after all slow HTTP fetches finish.
+	autopilotMutationMu.Lock()
+	defer autopilotMutationMu.Unlock()
+
+	var policy OHLaoAutopilotPolicy
+	var writer sub2api.Writer
+	if allowActions && contextOwner(ctx) == "main" {
+		policy = loadOHLaoAutopilotPolicy(ctx, d.DB)
+		writer = newSub2APIWriter()
+	} else {
+		allowActions = false
+	}
+	canAutoStop := policy.Enabled && !sub2api.WriteDisabled() &&
+		(policy.Mode == autopilotModeStopLoss || policy.Mode == autopilotModeFull) &&
+		policy.AutoDisableInvalidKeys
+
+	// Preload all existing key snapshots in a single query to avoid per-channel N+1 reads.
+	allPrevSnaps := []storage.OHLaoUpstreamKeySnapshot{}
+	if err := storage.InstanceRows(d.DB.WithContext(ctx), contextOwner(ctx)).Find(&allPrevSnaps).Error; err != nil {
+		return res, err
+	}
+	prevByChannel := make(map[uint][]storage.OHLaoUpstreamKeySnapshot, len(channels))
+	for _, ps := range allPrevSnaps {
+		prevByChannel[ps.ChannelID] = append(prevByChannel[ps.ChannelID], ps)
+	}
+
 	defaultQuotaCNY, localQuotaCNY, _ := ohlaoQuotaExchangeRates()
 
 	for _, ch := range channels {
 		res.ChannelsScanned++
 		out, ok := fetched[ch.ID]
 		if !ok || out.err != nil {
+			if out.err != nil && connector.IsUnsupportedError(out.err) {
+				continue
+			}
 			res.ChannelsFailed++
 			if out.err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 拉取密钥失败 (%s)", ch.Name, out.err.Error()))
@@ -215,9 +235,15 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 			continue
 		}
 
+		// A scope edit during the HTTP fetch is not an upstream deletion.
+		current, readErr := d.Channels.FindByID(ch.ID)
+		if readErr != nil || !slices.Equal(ch.AssignedKeyIDs, current.AssignedKeyIDs) {
+			res.ChannelsFailed++
+			res.Warnings = append(res.Warnings, ch.Name+": 渠道或 Key 分配已变化，请重新同步")
+			continue
+		}
 		// Load existing snapshots for this channel to preserve standby flags & detect removals.
-		var prevList []storage.OHLaoUpstreamKeySnapshot
-		_ = d.DB.WithContext(ctx).Where("channel_id = ?", ch.ID).Find(&prevList).Error
+		prevList := prevByChannel[ch.ID]
 		prevByKeyID := make(map[int64]storage.OHLaoUpstreamKeySnapshot, len(prevList))
 		prevActiveCount := 0
 		for _, ps := range prevList {
@@ -245,10 +271,7 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 		// Build per-key Sub2API match index.
 		keyBySecret := map[string]connector.APIKey{}
 		for _, k := range out.keys {
-			s := strings.TrimSpace(k.Key)
-			if isPlaintextAPIKey(s) {
-				keyBySecret[s] = k
-			}
+			indexAPIKeySecret(keyBySecret, k)
 		}
 		linkedAccountsByKeyID := map[int64][]int64{}
 		linkedGroupsByKeyID := map[int64][]int64{}
@@ -272,6 +295,13 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 				}
 			}
 		}
+
+		type disabledKeyAction struct {
+			snap       storage.OHLaoUpstreamKeySnapshot
+			linkedAccs []int64
+		}
+		toUpsert := make([]storage.OHLaoUpstreamKeySnapshot, 0, len(out.keys))
+		disabledActions := make([]disabledKeyAction, 0)
 
 		seenKeyIDs := map[int64]bool{}
 		for _, k := range out.keys {
@@ -310,7 +340,8 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 			grpRaw, _ := json.Marshal(nonNilInt64(linkedGrps))
 
 			statusCode := upstreamKeyStatusCode(k.Status, k.ExpiresAt, k.ExpiredTime)
-			quotaExhausted := !k.UnlimitedQuota && k.Quota > 0 && k.QuotaUsed >= k.Quota
+			isUnlimited := k.UnlimitedQuota || (ch.Type != storage.ChannelTypeNewAPI && k.Quota <= 0)
+			quotaExhausted := !isUnlimited && ((ch.Type == storage.ChannelTypeNewAPI && k.Quota-k.QuotaUsed <= 0.0001) || (k.Quota > 0 && k.QuotaUsed >= k.Quota))
 			healthFlag := "ok"
 			if statusCode != 1 || quotaExhausted {
 				healthFlag = "disabled"
@@ -337,8 +368,7 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 					if !capabilityTagsCompatible(inferCapabilityTags(g.Name, g.Description), tags) {
 						continue
 					}
-					netSell := g.SellRate * (1 - policy.SellerDiscountFactorPct/100.0)
-					if netSell > 0 && ((netSell-effRatio)/netSell)*100 >= policy.ArbitrageMinSavingsPct {
+					if supplyPrices[g.ID].admit(effRatio, math.Max(policy.ArbitrageMinSavingsPct, margins[g.ID])) {
 						healthFlag = "arbitrage"
 						res.ArbitrageFound++
 						break
@@ -350,7 +380,13 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 			if hasPrev && !prev.FirstSeenAt.IsZero() {
 				firstSeen = prev.FirstSeenAt
 			}
+			fallback := []int64{}
+			if k.GroupFallbackEnabled {
+				fallback = k.FallbackGroupIDs
+			}
+			fallbackRaw, _ := json.Marshal(fallback)
 			snap := storage.OHLaoUpstreamKeySnapshot{
+				FallbackGroupIDsJSON:  string(fallbackRaw),
 				ChannelID:             ch.ID,
 				UpstreamKeyID:         k.ID,
 				ChannelName:           ch.Name,
@@ -365,7 +401,7 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 				UpstreamRatio:         roundAutoPricingFloat(upRatio),
 				EffectiveRatio:        effRatio,
 				UpstreamStatus:        statusCode,
-				UnlimitedQuota:        k.UnlimitedQuota || k.Quota <= 0,
+				UnlimitedQuota:        isUnlimited,
 				RemainQuota:           int64(math.Round(math.Max(0, k.Quota-k.QuotaUsed) * 10000)),
 				UsedQuota:             int64(math.Round(k.QuotaUsed * 10000)),
 				CapabilityTagsJSON:    string(tagsRaw),
@@ -380,23 +416,9 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 				LastSeenAt:            now,
 				UpdatedAt:             now,
 			}
-			if err := d.DB.WithContext(ctx).Clauses(clause.OnConflict{
-				Columns: []clause.Column{{Name: "channel_id"}, {Name: "upstream_key_id"}},
-				DoUpdates: clause.AssignmentColumns([]string{
-					"channel_name", "channel_type", "channel_balance", "key_name", "key_masked",
-					"upstream_group", "upstream_group_id", "upstream_description", "inferred_platform", "upstream_ratio",
-					"effective_ratio", "upstream_status", "unlimited_quota", "remain_quota", "used_quota",
-					"capability_tags_json", "linked_account_ids_json", "linked_group_ids_json", "linked_credentials_json",
-					"health_flag", "missing_streak", "last_seen_at", "updated_at",
-				}),
-			}).Create(&snap).Error; err == nil {
-				res.KeysUpserted++
-			}
-
-			// Handle confirmed disabled/exhausted in-use key.
+			toUpsert = append(toUpsert, snap)
 			if healthFlag == "disabled" && len(linkedAccs) > 0 {
-				res.InvalidDetected++
-				handleInvalidatedUpstreamKey(ctx, d, writer, policy, canAutoStop, snap, linkedAccs, "上游密钥已禁用或额度耗尽", &res.AutoPausedCount)
+				disabledActions = append(disabledActions, disabledKeyAction{snap: snap, linkedAccs: linkedAccs})
 			}
 		}
 
@@ -411,26 +433,66 @@ func SyncOHLaoUpstreamKeyHub(ctx context.Context, d *Deps) (ohlaoKeyHubSyncResul
 				}
 			}
 		}
-		if prevActiveCount >= 3 && missingActiveCount*2 > prevActiveCount {
+		skipMissing := prevActiveCount >= 3 && missingActiveCount*2 > prevActiveCount
+		if skipMissing {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 单轮缺失 %d/%d 条密钥，触发防误杀冻结删除判定", ch.Name, missingActiveCount, prevActiveCount))
+		}
+
+		// Batch persist upserts and missing-streak updates inside one transaction per channel.
+		if txErr := d.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if len(toUpsert) > 0 {
+				if err := tx.Clauses(clause.OnConflict{
+					Columns: []clause.Column{{Name: "channel_id"}, {Name: "upstream_key_id"}},
+					DoUpdates: clause.AssignmentColumns([]string{
+						"channel_name", "channel_type", "channel_balance", "key_name", "key_masked",
+						"fallback_group_ids_json", "upstream_group", "upstream_group_id", "upstream_description", "inferred_platform", "upstream_ratio",
+						"effective_ratio", "upstream_status", "unlimited_quota", "remain_quota", "used_quota",
+						"capability_tags_json", "linked_account_ids_json", "linked_group_ids_json", "linked_credentials_json",
+						"health_flag", "missing_streak", "last_seen_at", "updated_at",
+					}),
+				}).CreateInBatches(&toUpsert, 100).Error; err != nil {
+					return err
+				}
+			}
+			if !skipMissing {
+				for _, prev := range missingList {
+					nextStreak := prev.MissingStreak + 1
+					updates := map[string]any{
+						"missing_streak": nextStreak,
+						"updated_at":     now,
+					}
+					if nextStreak >= 2 {
+						updates["upstream_status"] = -1
+						updates["health_flag"] = "removed"
+					}
+					if err := tx.Model(&storage.OHLaoUpstreamKeySnapshot{}).Where("id = ?", prev.ID).Updates(updates).Error; err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); txErr != nil {
+			res.ChannelsFailed++
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 保存密钥快照失败", ch.Name))
 			continue
 		}
-		for _, prev := range missingList {
-			nextStreak := prev.MissingStreak + 1
-			updates := map[string]any{
-				"missing_streak": nextStreak,
-				"updated_at":     now,
-			}
-			if nextStreak >= 2 {
-				updates["upstream_status"] = -1
-				updates["health_flag"] = "removed"
-			}
-			_ = d.DB.WithContext(ctx).Model(&storage.OHLaoUpstreamKeySnapshot{}).Where("id = ?", prev.ID).Updates(updates).Error
-			if nextStreak >= 2 {
-				linkedAccs := parseJSONInt64Slice(prev.LinkedAccountIDsJSON)
-				if len(linkedAccs) > 0 {
-					res.InvalidDetected++
-					handleInvalidatedUpstreamKey(ctx, d, writer, policy, canAutoStop, prev, linkedAccs, "上游已连续 2 轮确认删除该密钥", &res.AutoPausedCount)
+		res.KeysUpserted += len(toUpsert)
+
+		if !allowActions {
+			continue
+		}
+		for _, act := range disabledActions {
+			res.InvalidDetected++
+			handleInvalidatedUpstreamKey(ctx, d, writer, policy, canAutoStop, act.snap, act.linkedAccs, "上游密钥已禁用或额度耗尽", &res.AutoPausedCount)
+		}
+		if !skipMissing {
+			for _, prev := range missingList {
+				if prev.MissingStreak+1 >= 2 {
+					linkedAccs := parseJSONInt64Slice(prev.LinkedAccountIDsJSON)
+					if len(linkedAccs) > 0 {
+						res.InvalidDetected++
+						handleInvalidatedUpstreamKey(ctx, d, writer, policy, canAutoStop, prev, linkedAccs, "上游已连续 2 轮确认删除该密钥", &res.AutoPausedCount)
+					}
 				}
 			}
 		}
@@ -557,6 +619,22 @@ type ohlaoModelSyncResult struct {
 	SyncedAt  time.Time                     `json:"synced_at"`
 }
 
+var (
+	modelsProbeClientOnce sync.Once
+	modelsProbeClient     *http.Client
+)
+
+func sharedModelsProbeHTTPClient() *http.Client {
+	modelsProbeClientOnce.Do(func() {
+		modelsProbeClient = &http.Client{
+			Timeout:       8 * time.Second,
+			Transport:     outbound.NewSafeTransport(5*time.Second, 5*time.Second, 8*time.Second),
+			CheckRedirect: outbound.SafeRedirectCheck,
+		}
+	})
+	return modelsProbeClient
+}
+
 func fetchUpstreamModelsList(ctx context.Context, platform, baseURL, apiKey string) ([]string, error) {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" || strings.TrimSpace(apiKey) == "" {
@@ -577,18 +655,14 @@ func fetchUpstreamModelsList(ctx context.Context, platform, baseURL, apiKey stri
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "ohlao-ops-model-sync/1.6")
+	req.Header.Set("User-Agent", "ops-model-sync/1.9")
 	if plat == "anthropic" && strings.Contains(strings.ToLower(base), "api.anthropic.com") {
 		req.Header.Set("x-api-key", apiKey)
 		req.Header.Set("anthropic-version", "2023-06-01")
 	} else {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	client := &http.Client{
-		Timeout:       8 * time.Second,
-		Transport:     outbound.NewSafeTransport(5*time.Second, 5*time.Second, 8*time.Second),
-		CheckRedirect: outbound.SafeRedirectCheck,
-	}
+	client := sharedModelsProbeHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -750,7 +824,7 @@ func syncActiveSub2APIUpstreamModels(ctx context.Context, d *Deps, filterGroupID
 				} else if dryRun {
 					item.Status = "updated"
 				} else {
-					if uErr := extWriter.SetAccountModelMapping(ctx, a.ID, nextMap, "ohlao-ops key-hub model sync"); uErr != nil {
+					if uErr := extWriter.SetAccountModelMapping(ctx, a.ID, nextMap, "ops key-hub model sync"); uErr != nil {
 						item.Status = "failed"
 						item.Error = uErr.Error()
 					} else {
@@ -841,11 +915,16 @@ func ohlaoGetKeyHubOverview(c *gin.Context, d *Deps) {
 	}
 	ctx := c.Request.Context()
 	var snaps []storage.OHLaoUpstreamKeySnapshot
-	if err := d.DB.WithContext(ctx).Order("channel_id asc, upstream_key_id asc").Find(&snaps).Error; err != nil {
+	if err := requestRows(c, d).Order("channel_id asc, upstream_key_id asc").Find(&snaps).Error; err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
 
+	links, err := newAPIKeyLinks(ctx, d)
+	if err != nil {
+		fail(c, 500, err)
+		return
+	}
 	healthFilter := strings.ToLower(strings.TrimSpace(c.Query("filter")))
 	platformFilter := strings.ToLower(strings.TrimSpace(c.Query("platform")))
 	search := strings.ToLower(strings.TrimSpace(c.Query("q")))
@@ -866,8 +945,17 @@ func ohlaoGetKeyHubOverview(c *gin.Context, d *Deps) {
 		standbyGrps := parseJSONInt64Slice(s.StandbyGroupIDsJSON)
 		tags := parseJSONStringSlice(s.CapabilityTagsJSON)
 
+		link := links[upstreamKeyRef{s.ChannelID, s.UpstreamKeyID}]
+		if requestOwner(c) != "main" {
+			linkedAccs, linkedGrps, standbyGrps = []int64{}, []int64{}, []int64{}
+			s.StandbyApproved = link.Ready
+			if s.HealthFlag != "removed" && s.HealthFlag != "disabled" {
+				s.HealthFlag = "ok"
+			}
+		}
+		linked := len(linkedAccs) > 0 || len(link.Channels) > 0
 		summary.TotalKeys++
-		if len(linkedAccs) > 0 {
+		if linked {
 			summary.LinkedKeys++
 		} else {
 			summary.UnlinkedKeys++
@@ -901,8 +989,12 @@ func ohlaoGetKeyHubOverview(c *gin.Context, d *Deps) {
 			if s.HealthFlag != "inverted" && s.HealthFlag != "thin_margin" {
 				continue
 			}
+		case "linked":
+			if !linked {
+				continue
+			}
 		case "unlinked":
-			if len(linkedAccs) > 0 {
+			if linked {
 				continue
 			}
 		case "standby":
@@ -918,6 +1010,7 @@ func ohlaoGetKeyHubOverview(c *gin.Context, d *Deps) {
 		}
 
 		items = append(items, ohlaoKeyHubItem{
+			newAPIKeyLink:       link,
 			ID:                  s.ID,
 			ChannelID:           s.ChannelID,
 			ChannelName:         s.ChannelName,
@@ -981,7 +1074,7 @@ func ohlaoGetKeyHubOverview(c *gin.Context, d *Deps) {
 }
 
 func ohlaoSyncKeyHub(c *gin.Context, d *Deps) {
-	res, err := SyncOHLaoUpstreamKeyHub(c.Request.Context(), d)
+	res, err := syncUpstreamKeyInventory(c.Request.Context(), d, requestOwner(c) == "main" && effectiveSub2APIDSN() != "")
 	if err != nil {
 		fail(c, http.StatusBadGateway, err)
 		return

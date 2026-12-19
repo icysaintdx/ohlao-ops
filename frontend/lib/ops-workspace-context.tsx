@@ -1,38 +1,15 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
-import type { OwnedSite } from "@/lib/api-types"
-import { useOwnedSites, useSystemConfig } from "@/lib/queries"
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react"
+import { RequestInstanceContext, resolveWorkspaceID, workspaceInstances } from "@/lib/instance-scope"
+import { setRequestInstance } from "@/lib/api"
+import { useOwnedSites, useSystemCapabilities } from "@/lib/queries"
 import { safeStorageGet, safeStorageSet } from "@/lib/utils"
 
 const SELECTED_INSTANCE_KEY = "ohlao_ops_selected_instance_v1"
 
-const DEDICATED_POOL_KINDS = new Set([
-  "codex2api",
-  "cpa",
-  "claude_relay",
-  "litellm",
-  "gptload",
-  "openai_pool",
-])
-
-function isPlatformOwnedSite(site: OwnedSite): boolean {
-  const role = String(site.site_role || "").toLowerCase()
-  if (role === "pool") return false
-  if (role === "site") return true
-  const kind = String(site.site_kind || "").toLowerCase()
-  if (DEDICATED_POOL_KINDS.has(kind)) return false
-  if (["sub2api", "newapi", "oneapi", "veloera"].includes(kind)) return true
-  const text = `${site.name} ${site.url}`.toLowerCase()
-  return (
-    text.includes("newapi") ||
-    text.includes("sub2api") ||
-    text.includes("oneapi") ||
-    text.includes("veloera") ||
-    text.includes("副站")
-  )
-}
-
 interface OpsWorkspaceValue {
   selectedInstanceID: string
+  isDual: boolean
+  showOverview: boolean
   isMainInstance: boolean
   selectInstance: (id: string) => void
 }
@@ -40,9 +17,9 @@ interface OpsWorkspaceValue {
 const OpsWorkspaceContext = createContext<OpsWorkspaceValue | null>(null)
 
 export function OpsWorkspaceProvider({ children }: { children: ReactNode }) {
-  const [selectedInstanceID, setSelectedInstanceID] = useState(() => readSelectedInstanceID())
+  const [requested, setSelectedInstanceID] = useState(() => readSelectedInstanceID())
   const ownedSites = useOwnedSites()
-  const systemConfig = useSystemConfig()
+  const capabilities = useSystemCapabilities()
 
   const selectInstance = useCallback((id: string) => {
     const next = id.trim() || "main"
@@ -59,53 +36,55 @@ export function OpsWorkspaceProvider({ children }: { children: ReactNode }) {
       setSelectedInstanceID(detail?.id?.trim() || readSelectedInstanceID())
     }
     window.addEventListener("ohlao-ops:selected-instance", syncFromExternalStore)
-    window.addEventListener("storage", syncFromExternalStore)
     return () => {
       window.removeEventListener("ohlao-ops:selected-instance", syncFromExternalStore)
-      window.removeEventListener("storage", syncFromExternalStore)
     }
   }, [])
 
-  // 单点维护非法 selectedInstanceID 自动回退 "main" 的逻辑：
-  // 仅当系统配置与站点列表已就绪时校验，避免加载过程中或离线场景误覆盖。
+  // The persisted choice initializes new tabs. An open tab keeps its own
+  // selection, including when another tab edits the default.
+  const ready = Boolean(capabilities.data && ownedSites.data)
+  const selectedInstanceID = ready
+    ? resolveWorkspaceID(requested, ownedSites.data ?? [], capabilities.data)
+    : capabilities.error || ownedSites.error ? "unavailable" : "pending"
+
+  useLayoutEffect(() => {
+    setRequestInstance(selectedInstanceID)
+    return () => setRequestInstance(null)
+  }, [selectedInstanceID])
+
   useEffect(() => {
-    if (selectedInstanceID === "main") return
-    if (systemConfig.loading || ownedSites.loading) return
-    if (systemConfig.data == null || ownedSites.data == null) return
-
-    const multiInstanceEnabled = Boolean(systemConfig.data.config?.upstream?.multiInstanceMonitoringEnabled)
-    if (!multiInstanceEnabled) {
-      selectInstance("main")
-      return
+    if (ready && selectedInstanceID !== "unconfigured" && selectedInstanceID !== requested) {
+      selectInstance(selectedInstanceID)
     }
+  }, [ready, requested, selectedInstanceID, selectInstance])
 
-    const validSiteIDs = new Set(
-      ownedSites.data.filter(isPlatformOwnedSite).map((site) => `site:${site.id}`),
-    )
-    if (!validSiteIDs.has(selectedInstanceID)) {
-      selectInstance("main")
-    }
-  }, [
-    ownedSites.data,
-    ownedSites.loading,
-    selectInstance,
-    selectedInstanceID,
-    systemConfig.data,
-    systemConfig.loading,
-  ])
-
+  const { dual: isDual, showOverview } = workspaceInstances(ownedSites.data ?? [], capabilities.data)
   const value = useMemo(
-    () => ({ selectedInstanceID, isMainInstance: selectedInstanceID === "main", selectInstance }),
-    [selectInstance, selectedInstanceID],
+    () => ({ selectedInstanceID, isDual, showOverview, isMainInstance: selectedInstanceID === "main", selectInstance }),
+    [selectInstance, selectedInstanceID, isDual, showOverview],
   )
 
-  return <OpsWorkspaceContext.Provider value={value}>{children}</OpsWorkspaceContext.Provider>
+  if (selectedInstanceID === "unavailable") {
+    return <div role="alert" className="p-6 text-sm">无法读取主站配置。
+      <button type="button" className="ml-2 underline" onClick={() => void Promise.allSettled([capabilities.refetch(), ownedSites.refetch()])}>重试</button>
+    </div>
+  }
+  return (
+    <OpsWorkspaceContext.Provider value={value}>
+      <RequestInstanceContext.Provider value={selectedInstanceID}>{children}</RequestInstanceContext.Provider>
+    </OpsWorkspaceContext.Provider>
+  )
 }
 
 export function useOpsWorkspace() {
   const value = useContext(OpsWorkspaceContext)
   if (!value) throw new Error("useOpsWorkspace must be used inside OpsWorkspaceProvider")
   return value
+}
+
+export function useOptionalOpsWorkspace() {
+  return useContext(OpsWorkspaceContext)
 }
 
 function readSelectedInstanceID() {

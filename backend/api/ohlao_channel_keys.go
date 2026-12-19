@@ -55,6 +55,7 @@ type channelKeyUpstreamGroupItem struct {
 }
 
 type channelKeyWorkspaceItem struct {
+	newAPIKeyLink
 	connector.APIKey
 	KeyMaskedView  string                    `json:"key_masked_view"`
 	LinkedAccounts []channelKeyLinkedAccount `json:"linked_accounts"`
@@ -70,18 +71,18 @@ type channelKeyPlatformDefault struct {
 }
 
 type channelKeyWorkspaceResponse struct {
-	Channel             storage.Channel              `json:"channel"`
-	SyncedAt            *time.Time                   `json:"synced_at,omitempty"`
-	RateSyncError       string                       `json:"rate_sync_error,omitempty"`
-	Sub2APIConnected    bool                         `json:"sub2api_connected"`
-	Sub2APIError        string                       `json:"sub2api_error,omitempty"`
-	CanWrite            bool                         `json:"can_write"`
-	WriteDisabledReason string                       `json:"write_disabled_reason,omitempty"`
+	Channel             storage.Channel               `json:"channel"`
+	SyncedAt            *time.Time                    `json:"synced_at,omitempty"`
+	RateSyncError       string                        `json:"rate_sync_error,omitempty"`
+	Sub2APIConnected    bool                          `json:"sub2api_connected"`
+	Sub2APIError        string                        `json:"sub2api_error,omitempty"`
+	CanWrite            bool                          `json:"can_write"`
+	WriteDisabledReason string                        `json:"write_disabled_reason,omitempty"`
 	UpstreamGroups      []channelKeyUpstreamGroupItem `json:"upstream_groups"`
-	Items               []channelKeyWorkspaceItem    `json:"items"`
-	Sub2APIGroups       []ohlaoSchedulerGroup        `json:"sub2api_groups"`
-	PlatformDefaults    []channelKeyPlatformDefault  `json:"platform_defaults"`
-	Summary             channelKeyWorkspaceSummary   `json:"summary"`
+	Items               []channelKeyWorkspaceItem     `json:"items"`
+	Sub2APIGroups       []ohlaoSchedulerGroup         `json:"sub2api_groups"`
+	PlatformDefaults    []channelKeyPlatformDefault   `json:"platform_defaults"`
+	Summary             channelKeyWorkspaceSummary    `json:"summary"`
 }
 
 type channelKeyWorkspaceSummary struct {
@@ -266,7 +267,7 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 	subErrMsg := ""
 	subGroups := []ohlaoSchedulerGroup{}
 	accountRows := []channelKeyAccountRow{}
-	if openChannelKeysSubDB != nil {
+	if target := c.GetHeader("X-OPS-Instance"); openChannelKeysSubDB != nil && (target == "" || target == "main") {
 		subDB, dbErr := openChannelKeysSubDB(ctx)
 		if dbErr != nil {
 			subErrMsg = dbErr.Error()
@@ -287,7 +288,9 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 
 	canWrite := false
 	writeDisabledReason := ""
-	if sub2api.WriteDisabled() {
+	if requestOwner(c) != "main" {
+		writeDisabledReason = "请在智能调控中按本站销售组接入渠道"
+	} else if sub2api.WriteDisabled() {
 		writeDisabledReason = "已开启 SUB2API_SCHEDULER_WRITE_DISABLED 只读保护，仅允许查看"
 	} else if !subConnected {
 		writeDisabledReason = "主站 Sub2API 数据库未连接"
@@ -303,12 +306,9 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 	}
 
 	// Build exact & masked index per upstream key -> matched Sub2API accounts.
-	keyBySecret := make(map[string]connector.APIKey, len(upstreamKeys))
+	keyBySecret := make(map[string]connector.APIKey, len(upstreamKeys)*2)
 	for _, k := range upstreamKeys {
-		trimmed := strings.TrimSpace(k.Key)
-		if isPlaintextAPIKey(trimmed) {
-			keyBySecret[trimmed] = k
-		}
+		indexAPIKeySecret(keyBySecret, k)
 	}
 	linkedByKeyID := make(map[int64][]channelKeyLinkedAccount)
 	matchedAccountIDs := make(map[int64]bool)
@@ -321,6 +321,11 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 		linkedByKeyID[matchedKey.ID] = append(linkedByKeyID[matchedKey.ID], toChannelKeyLinkedAccount(row, matchSource, subGroupMeta))
 	}
 
+	links, linkErr := newAPIKeyLinks(ctx, d)
+	if linkErr != nil {
+		fail(c, 500, linkErr)
+		return
+	}
 	items := make([]channelKeyWorkspaceItem, 0, len(upstreamKeys))
 	syncedCount := 0
 	for _, rawKey := range upstreamKeys {
@@ -337,10 +342,12 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 			linked = []channelKeyLinkedAccount{}
 		}
 		sort.Slice(linked, func(i, j int) bool { return linked[i].ID < linked[j].ID })
-		if len(linked) > 0 {
+		link := links[upstreamKeyRef{id, k.ID}]
+		if len(linked) > 0 || len(link.Channels) > 0 {
 			syncedCount++
 		}
 		items = append(items, channelKeyWorkspaceItem{
+			newAPIKeyLink:  link,
 			APIKey:         k,
 			KeyMaskedView:  maskedView,
 			LinkedAccounts: linked,
@@ -473,6 +480,9 @@ func provisionChannelKeyToSub2API(c *gin.Context, d *Deps) {
 	ctx := c.Request.Context()
 	var adminClient sub2api.AccountAdminClient
 	if in.SyncToSub2API {
+		if !allowSub2Target(c, d) {
+			return
+		}
 		if rejectIfSub2WriteDisabled(c) {
 			return
 		}
@@ -487,6 +497,7 @@ func provisionChannelKeyToSub2API(c *gin.Context, d *Deps) {
 		}
 	}
 
+	defer invalidateChannelAPIKeysCache(id)
 	created, err := d.ChannelSvc.CreateAPIKey(ctx, id, connector.APIKeyCreateRequest(in.channelAPIKeyCreateInput))
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
@@ -601,6 +612,9 @@ func provisionChannelKeyToSub2API(c *gin.Context, d *Deps) {
 }
 
 func syncExistingChannelKeyToSub2API(c *gin.Context, d *Deps) {
+	if !allowSub2Target(c, d) {
+		return
+	}
 	id, err := uintParam(c, "id")
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
@@ -691,7 +705,7 @@ func syncExistingChannelKeyToSub2API(c *gin.Context, d *Deps) {
 				for _, row := range rows {
 					if normalizeChannelAPIKeySecret(ch.Type, row.Baseline.APIKey) == plainKey || strings.TrimSpace(row.Baseline.APIKey) == plainKey {
 						c.JSON(http.StatusConflict, gin.H{
-							"error":              fmt.Sprintf("该密钥已同步至我方 Sub2API 账号 #%d（%s），请勿重复添加", row.Baseline.ID, row.Baseline.Name),
+							"error":               fmt.Sprintf("该密钥已同步至我方 Sub2API 账号 #%d（%s），请勿重复添加", row.Baseline.ID, row.Baseline.Name),
 							"existing_account_id": row.Baseline.ID,
 						})
 						return
@@ -742,6 +756,9 @@ func syncExistingChannelKeyToSub2API(c *gin.Context, d *Deps) {
 }
 
 func updateChannelKeySub2APIAccountGroups(c *gin.Context, d *Deps) {
+	if !allowSub2Target(c, d) {
+		return
+	}
 	if _, err := uintParam(c, "id"); err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
@@ -823,6 +840,9 @@ func deleteChannelKeyWithSub2APISync(c *gin.Context, d *Deps) {
 	}
 
 	if action != "none" && len(uniqueAccountIDs) > 0 {
+		if !allowSub2Target(c, d) {
+			return
+		}
 		if rejectIfSub2WriteDisabled(c) {
 			return
 		}
@@ -852,6 +872,7 @@ func deleteChannelKeyWithSub2APISync(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	invalidateChannelAPIKeysCache(id)
 	deleteOHLaoRevealedAPIKeyEntry(id, keyID)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -963,16 +984,16 @@ func buildSub2APICreateAccountRequest(
 	}
 	confirm := in.ConfirmMixedChannelRisk
 	req := sub2api.CreateAccountRequest{
-		Name:        name,
-		Notes:       &notesText,
-		Platform:    strings.TrimSpace(in.Platform),
-		Type:        "apikey",
-		Credentials: map[string]any{"api_key": plainKey, "base_url": strings.TrimSpace(in.BaseURL)},
-		ProxyID:     in.ProxyID,
-		Concurrency: concurrency,
-		Priority:    priority,
+		Name:           name,
+		Notes:          &notesText,
+		Platform:       strings.TrimSpace(in.Platform),
+		Type:           "apikey",
+		Credentials:    map[string]any{"api_key": plainKey, "base_url": strings.TrimSpace(in.BaseURL)},
+		ProxyID:        in.ProxyID,
+		Concurrency:    concurrency,
+		Priority:       priority,
 		RateMultiplier: in.RateMultiplier,
-		GroupIDs:    in.GroupIDs,
+		GroupIDs:       in.GroupIDs,
 	}
 	if confirm {
 		req.ConfirmMixedChannelRisk = &confirm

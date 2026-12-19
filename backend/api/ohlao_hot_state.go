@@ -160,6 +160,7 @@ func resetHotStateLocalCache() {
 	hotStateLocalCacheMu.Lock()
 	hotStateLocalCache = map[string]hotStateLocalCacheEntry{}
 	hotStateLocalCacheMu.Unlock()
+	closeHotStateRedisPool()
 }
 
 func loadHotStateSingleflight(
@@ -287,7 +288,9 @@ func loadOHLaoRuntimeHotState(ctx context.Context, db *sql.DB, windowMinutes int
 		byModelRaw   []byte
 		byChannelRaw []byte
 	)
-	err := db.QueryRowContext(ctx, `
+	_, ignoredMap, _ := parseIgnoredErrorClasses("", false)
+	effectiveErrSQL := opsErrorEffectiveWhereSQL("", ignoredMap)
+	query := fmt.Sprintf(`
 		WITH base AS MATERIALIZED (
 			SELECT
 				account_id,
@@ -310,18 +313,18 @@ func loadOHLaoRuntimeHotState(ctx context.Context, db *sql.DB, windowMinutes int
 		err_summary AS (
 			SELECT COUNT(*) AS errors
 			FROM ops_error_logs
-			WHERE created_at > NOW() - ($1::int * INTERVAL '1 minute')
+			WHERE created_at > NOW() - ($1::int * INTERVAL '1 minute') AND (%s)
 		),
 		err_acc AS (
 			SELECT account_id, COUNT(*) AS errors
 			FROM ops_error_logs
-			WHERE created_at > NOW() - ($1::int * INTERVAL '1 minute') AND account_id IS NOT NULL
+			WHERE created_at > NOW() - ($1::int * INTERVAL '1 minute') AND account_id IS NOT NULL AND (%s)
 			GROUP BY account_id
 		),
 		err_model AS (
 			SELECT COALESCE(NULLIF(requested_model, ''), NULLIF(upstream_model, ''), model, 'unknown') AS model_name, COUNT(*) AS errors
 			FROM ops_error_logs
-			WHERE created_at > NOW() - ($1::int * INTERVAL '1 minute')
+			WHERE created_at > NOW() - ($1::int * INTERVAL '1 minute') AND (%s)
 			GROUP BY 1
 		),
 		summary_agg AS (
@@ -409,7 +412,8 @@ func loadOHLaoRuntimeHotState(ctx context.Context, db *sql.DB, windowMinutes int
 			(SELECT payload FROM account_agg),
 			(SELECT payload FROM model_agg),
 			(SELECT payload FROM channel_agg)
-	`, windowMinutes, limit).Scan(&summaryRaw, &byAccountRaw, &byModelRaw, &byChannelRaw)
+	`, effectiveErrSQL, effectiveErrSQL, effectiveErrSQL)
+	err := db.QueryRowContext(ctx, query, windowMinutes, limit).Scan(&summaryRaw, &byAccountRaw, &byModelRaw, &byChannelRaw)
 	if err != nil {
 		return err
 	}
@@ -417,7 +421,7 @@ func loadOHLaoRuntimeHotState(ctx context.Context, db *sql.DB, windowMinutes int
 		if err := json.Unmarshal(summaryRaw, &out.Summary); err != nil {
 			return err
 		}
-		out.Summary.ErrorRate = rate(out.Summary.Errors, out.Summary.Requests)
+		out.Summary.ErrorRate = rate(out.Summary.Errors, out.Summary.Requests+out.Summary.Errors)
 	}
 	byAccount := []ohlaoRuntimeHotStateItem{}
 	if len(byAccountRaw) > 0 {
@@ -429,7 +433,7 @@ func loadOHLaoRuntimeHotState(ctx context.Context, db *sql.DB, windowMinutes int
 			if byAccount[i].AccountName != "" {
 				byAccount[i].Key = byAccount[i].AccountName
 			}
-			byAccount[i].ErrorRate = rate(byAccount[i].Errors, byAccount[i].Requests)
+			byAccount[i].ErrorRate = rate(byAccount[i].Errors, byAccount[i].Requests+byAccount[i].Errors)
 		}
 	}
 	byModel := []ohlaoRuntimeHotStateItem{}
@@ -437,7 +441,7 @@ func loadOHLaoRuntimeHotState(ctx context.Context, db *sql.DB, windowMinutes int
 		_ = json.Unmarshal(byModelRaw, &byModel)
 		for i := range byModel {
 			byModel[i].Key = byModel[i].Model
-			byModel[i].ErrorRate = rate(byModel[i].Errors, byModel[i].Requests)
+			byModel[i].ErrorRate = rate(byModel[i].Errors, byModel[i].Requests+byModel[i].Errors)
 		}
 	}
 	byChannel := []ohlaoRuntimeHotStateItem{}
@@ -449,7 +453,7 @@ func loadOHLaoRuntimeHotState(ctx context.Context, db *sql.DB, windowMinutes int
 			} else {
 				byChannel[i].Key = "unknown channel"
 			}
-			byChannel[i].ErrorRate = rate(byChannel[i].Errors, byChannel[i].Requests)
+			byChannel[i].ErrorRate = rate(byChannel[i].Errors, byChannel[i].Requests+byChannel[i].Errors)
 		}
 	}
 	out.ByAccount = byAccount
@@ -602,14 +606,48 @@ func ohlaoRuntimeHotStateRedisKey(cfg ohlaoRuntimeHotStateRedisConfig, window oh
 	return cfg.KeyPrefix + ":" + window.Key
 }
 
-func ohlaoRuntimeHotStateRedisGet(ctx context.Context, cfg ohlaoRuntimeHotStateRedisConfig, key string) (*ohlaoRuntimeHotStateSnapshot, error) {
-	conn, reader, err := ohlaoRuntimeHotStateRedisConn(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
+type hotStateRedisTarget struct {
+	addr     string
+	password string
+	db       int
+}
 
-	raw, err := redisCommandString(conn, reader, "GET", key)
+type hotStatePooledRedisConn struct {
+	target   hotStateRedisTarget
+	conn     net.Conn
+	reader   *bufio.Reader
+	idleFrom time.Time
+}
+
+const (
+	hotStateRedisPoolMaxIdle = 4
+	hotStateRedisPoolIdleTTL = 60 * time.Second
+)
+
+var (
+	hotStateRedisPoolMu sync.Mutex
+	hotStateRedisIdle   []*hotStatePooledRedisConn
+)
+
+func closeHotStateRedisPool() {
+	hotStateRedisPoolMu.Lock()
+	idle := hotStateRedisIdle
+	hotStateRedisIdle = nil
+	hotStateRedisPoolMu.Unlock()
+	for _, item := range idle {
+		if item != nil && item.conn != nil {
+			_ = item.conn.Close()
+		}
+	}
+}
+
+func ohlaoRuntimeHotStateRedisGet(ctx context.Context, cfg ohlaoRuntimeHotStateRedisConfig, key string) (*ohlaoRuntimeHotStateSnapshot, error) {
+	var raw string
+	err := withHotStateRedisConn(ctx, cfg, func(conn net.Conn, reader *bufio.Reader) error {
+		var cmdErr error
+		raw, cmdErr = redisCommandString(conn, reader, "GET", key)
+		return cmdErr
+	})
 	if errors.Is(err, errRedisNil) {
 		return nil, nil
 	}
@@ -624,12 +662,118 @@ func ohlaoRuntimeHotStateRedisGet(ctx context.Context, cfg ohlaoRuntimeHotStateR
 }
 
 func ohlaoRuntimeHotStateRedisSet(ctx context.Context, cfg ohlaoRuntimeHotStateRedisConfig, key string, payload []byte) error {
-	conn, reader, err := ohlaoRuntimeHotStateRedisConn(ctx, cfg)
+	ttl := strconv.Itoa(cfg.TTLSeconds)
+	val := string(payload)
+	return withHotStateRedisConn(ctx, cfg, func(conn net.Conn, reader *bufio.Reader) error {
+		return redisCommand(conn, reader, "SET", key, val, "EX", ttl)
+	})
+}
+
+func withHotStateRedisConn(ctx context.Context, cfg ohlaoRuntimeHotStateRedisConfig, fn func(net.Conn, *bufio.Reader) error) error {
+	entry, reused, err := acquireHotStateRedisConn(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	return redisCommand(conn, reader, "SET", key, string(payload), "EX", strconv.Itoa(cfg.TTLSeconds))
+	err = fn(entry.conn, entry.reader)
+	if err == nil || errors.Is(err, errRedisNil) {
+		releaseHotStateRedisConn(entry, true)
+		return err
+	}
+	releaseHotStateRedisConn(entry, false)
+	if !reused || ctx.Err() != nil {
+		return err
+	}
+	fresh, dialErr := dialHotStateRedisConn(ctx, cfg)
+	if dialErr != nil {
+		return dialErr
+	}
+	retryErr := fn(fresh.conn, fresh.reader)
+	releaseHotStateRedisConn(fresh, retryErr == nil || errors.Is(retryErr, errRedisNil))
+	return retryErr
+}
+
+func acquireHotStateRedisConn(ctx context.Context, cfg ohlaoRuntimeHotStateRedisConfig) (*hotStatePooledRedisConn, bool, error) {
+	if cfg.Addr == "" {
+		return nil, false, errors.New("SUB2API_REDIS_ADDR is not configured")
+	}
+	target := hotStateRedisTarget{addr: cfg.Addr, password: cfg.Password, db: cfg.DB}
+	now := time.Now()
+
+	hotStateRedisPoolMu.Lock()
+	var picked *hotStatePooledRedisConn
+	var stale []*hotStatePooledRedisConn
+	kept := hotStateRedisIdle[:0]
+	for i := len(hotStateRedisIdle) - 1; i >= 0; i-- {
+		item := hotStateRedisIdle[i]
+		if item == nil || item.conn == nil || now.Sub(item.idleFrom) >= hotStateRedisPoolIdleTTL {
+			stale = append(stale, item)
+			continue
+		}
+		if picked == nil && item.target == target {
+			picked = item
+			continue
+		}
+		kept = append(kept, item)
+	}
+	// Reverse kept back to FIFO order (oldest first for eviction).
+	for l, r := 0, len(kept)-1; l < r; l, r = l+1, r-1 {
+		kept[l], kept[r] = kept[r], kept[l]
+	}
+	hotStateRedisIdle = kept
+	hotStateRedisPoolMu.Unlock()
+
+	for _, item := range stale {
+		if item != nil && item.conn != nil {
+			_ = item.conn.Close()
+		}
+	}
+	if picked != nil {
+		_ = picked.conn.SetDeadline(time.Now().Add(2 * time.Second))
+		return picked, true, nil
+	}
+	fresh, err := dialHotStateRedisConn(ctx, cfg)
+	if err != nil {
+		return nil, false, err
+	}
+	return fresh, false, nil
+}
+
+func releaseHotStateRedisConn(entry *hotStatePooledRedisConn, healthy bool) {
+	if entry == nil || entry.conn == nil {
+		return
+	}
+	if !healthy {
+		_ = entry.conn.Close()
+		return
+	}
+	_ = entry.conn.SetDeadline(time.Time{})
+	entry.idleFrom = time.Now()
+
+	var evicted *hotStatePooledRedisConn
+	hotStateRedisPoolMu.Lock()
+	if len(hotStateRedisIdle) >= hotStateRedisPoolMaxIdle {
+		evicted = hotStateRedisIdle[0]
+		copy(hotStateRedisIdle, hotStateRedisIdle[1:])
+		hotStateRedisIdle = hotStateRedisIdle[:len(hotStateRedisIdle)-1]
+	}
+	hotStateRedisIdle = append(hotStateRedisIdle, entry)
+	hotStateRedisPoolMu.Unlock()
+
+	if evicted != nil && evicted.conn != nil {
+		_ = evicted.conn.Close()
+	}
+}
+
+func dialHotStateRedisConn(ctx context.Context, cfg ohlaoRuntimeHotStateRedisConfig) (*hotStatePooledRedisConn, error) {
+	conn, reader, err := ohlaoRuntimeHotStateRedisConn(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &hotStatePooledRedisConn{
+		target: hotStateRedisTarget{addr: cfg.Addr, password: cfg.Password, db: cfg.DB},
+		conn:   conn,
+		reader: reader,
+	}, nil
 }
 
 func ohlaoRuntimeHotStateRedisConn(ctx context.Context, cfg ohlaoRuntimeHotStateRedisConfig) (net.Conn, *bufio.Reader, error) {

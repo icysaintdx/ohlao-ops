@@ -119,6 +119,13 @@ export interface ApiError extends Error {
   body?: unknown
 }
 
+// Browser tab only. Never use localStorage as a live request target while a form is open.
+let requestInstance: string | null = null
+export function getRequestInstance() { return requestInstance }
+export function setRequestInstance(id: string | null) {
+  requestInstance = id
+}
+
 interface FetchOptions extends RequestInit {
   // 标记是登录请求本身，不要在 401 时触发登出回调（让 LoginPage 自己显示错误）。
   skipAuthErrorHandler?: boolean
@@ -136,6 +143,7 @@ export async function apiFetch<T = unknown>(
   const url = resolveApiUrl(path)
 
   const headers = new Headers(options.headers)
+  if (requestInstance && !headers.has("X-OPS-Instance")) headers.set("X-OPS-Instance", requestInstance)
   headers.set("Accept", "application/json")
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json")
@@ -215,6 +223,7 @@ export async function apiFetch<T = unknown>(
 export async function apiDownload(path: string): Promise<Blob> {
   const url = resolveApiUrl(path)
   const headers = new Headers({ Accept: "application/octet-stream" })
+  if (requestInstance) headers.set("X-OPS-Instance", requestInstance)
   const requestToken = getToken()
   if (requestToken) headers.set("Authorization", `Bearer ${requestToken}`)
   const res = await fetch(url, { headers })

@@ -26,7 +26,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp := g.Group("/channels")
 	gp.GET("", func(c *gin.Context) { listChannels(c, d) })
 	gp.GET("/rates", func(c *gin.Context) {
-		list, err := d.Rates.List()
+		list, err := d.Rates.ForInstance(requestOwner(c)).List()
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
@@ -35,6 +35,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	})
 	gp.POST("", func(c *gin.Context) { createChannel(c, d) })
 	gp.POST("/sync-all", func(c *gin.Context) { syncAllChannels(c, d) })
+	gp.POST("/check-duplicate-wallet", func(c *gin.Context) { checkDuplicateChannelWallet(c, d) })
 	gp.POST("/test-connection", func(c *gin.Context) { testChannelConnection(c, d) })
 	gp.POST("/test-login", func(c *gin.Context) { testUnsavedLogin(c, d) })
 	gp.GET("/:id", func(c *gin.Context) { getChannel(c, d) })
@@ -72,6 +73,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 }
 
 type channelInput struct {
+	AssignedKeyIDs         []int64                `json:"assigned_key_ids"`
 	Name                   string                 `json:"name" binding:"required"`
 	Type                   storage.ChannelType    `json:"type" binding:"required"`
 	SiteURL                string                 `json:"site_url" binding:"required"`
@@ -99,6 +101,7 @@ type channelInput struct {
 }
 
 type channelUpdateInput struct {
+	AssignedKeyIDs         *[]int64                `json:"assigned_key_ids"`
 	Name                   *string                 `json:"name"`
 	Type                   *storage.ChannelType    `json:"type"`
 	SiteURL                *string                 `json:"site_url"`
@@ -152,9 +155,11 @@ type channelLoginTestInput struct {
 
 type channelOutput struct {
 	storage.Channel
-	URLAliases []string `json:"url_aliases"`
-	UserID     string   `json:"user_id,omitempty"`
-	TokenKind  string   `json:"token_kind,omitempty"`
+	URLAliases              []string                  `json:"url_aliases"`
+	UserID                  string                    `json:"user_id,omitempty"`
+	TokenKind               string                    `json:"token_kind,omitempty"`
+	BalanceDetail           *connector.BalanceDetail  `json:"balance_detail,omitempty"`
+	DuplicateWalletWarnings []channelWalletDupWarning `json:"duplicate_wallet_warnings,omitempty"`
 }
 
 type channelRedeemInput struct {
@@ -183,7 +188,7 @@ func listChannels(c *gin.Context, d *Deps) {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		list, total, err := d.Channels.ListPage(page, pageSize)
+		list, total, err := d.Channels.ForInstance(requestOwner(c)).ListPage(page, pageSize)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
@@ -202,7 +207,7 @@ func listChannels(c *gin.Context, d *Deps) {
 		return
 	}
 
-	list, err := d.Channels.List()
+	list, err := d.Channels.ForInstance(requestOwner(c)).List()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -217,12 +222,14 @@ func createChannel(c *gin.Context, d *Deps) {
 		return
 	}
 	created, err := d.ChannelSvc.Create(channel.CreateInput{
+		InstanceID:             requestOwner(c),
 		Name:                   in.Name,
 		Type:                   in.Type,
 		SiteURL:                in.SiteURL,
 		ExternalRechargeURL:    in.ExternalRechargeURL,
 		UsageStatsPath:         in.UsageStatsPath,
 		URLAliases:             in.URLAliases,
+		AssignedKeyIDs:         in.AssignedKeyIDs,
 		Username:               in.Username,
 		SortOrder:              in.SortOrder,
 		Password:               in.Password,
@@ -258,6 +265,12 @@ func createChannel(c *gin.Context, d *Deps) {
 }
 
 func channelOutputs(d *Deps, list []storage.Channel) []channelOutput {
+	out := channelOutputsWithoutDup(d, list)
+	attachDuplicateWalletWarnings(d, list, out)
+	return out
+}
+
+func channelOutputsWithoutDup(d *Deps, list []storage.Channel) []channelOutput {
 	out := make([]channelOutput, 0, len(list))
 	if len(list) == 0 {
 		return out
@@ -309,6 +322,12 @@ func channelOutputWithUserID(d *Deps, ch storage.Channel, userID string) channel
 		out.URLAliases = []string{}
 	}
 	out.UserID = userID
+	if strings.TrimSpace(ch.LastBalanceDetail) != "" {
+		var detail connector.BalanceDetail
+		if json.Unmarshal([]byte(ch.LastBalanceDetail), &detail) == nil {
+			out.BalanceDetail = &detail
+		}
+	}
 	if d != nil && d.ChannelSvc != nil {
 		if detector, ok := d.ChannelSvc.(interface{ DetectTokenKind(*storage.Channel) string }); ok {
 			out.TokenKind = detector.DetectTokenKind(&ch)
@@ -374,6 +393,10 @@ func updateChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	if in.AssignedKeyIDs != nil {
+		autopilotMutationMu.Lock()
+		defer autopilotMutationMu.Unlock()
+	}
 	updated, err := d.ChannelSvc.Update(id, channel.UpdateInput{
 		Name:                   in.Name,
 		Type:                   in.Type,
@@ -381,6 +404,7 @@ func updateChannel(c *gin.Context, d *Deps) {
 		ExternalRechargeURL:    in.ExternalRechargeURL,
 		UsageStatsPath:         in.UsageStatsPath,
 		URLAliases:             in.URLAliases,
+		AssignedKeyIDs:         in.AssignedKeyIDs,
 		Username:               in.Username,
 		SortOrder:              in.SortOrder,
 		Password:               in.Password,
@@ -553,7 +577,7 @@ func doChannelConnectionProbe(ctx context.Context, client *http.Client, method s
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", "OHLao-Ops/1.0")
+	req.Header.Set("User-Agent", "OPS/1.0")
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, err
@@ -619,6 +643,7 @@ func testUnsavedLogin(c *gin.Context, d *Deps) {
 	})
 
 	if err := d.ChannelSvc.TestLoginCandidate(ctx, channel.CreateInput{
+		InstanceID:               requestOwner(c),
 		ReuseCredentialChannelID: in.ChannelID,
 		Name:                     in.Name,
 		Type:                     in.Type,
@@ -880,10 +905,25 @@ func createChannelAPIKey(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, fmt.Errorf("密钥名称不能为空"))
 		return
 	}
+	defer invalidateChannelAPIKeysCache(id)
 	res, err := d.ChannelSvc.CreateAPIKey(c.Request.Context(), id, connector.APIKeyCreateRequest(in))
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
+	}
+	if res == nil || res.ID <= 0 || !isPlaintextAPIKey(res.Key) {
+		existingID := int64(0)
+		if res != nil {
+			existingID = res.ID
+		}
+		if resolved, rErr := resolveNewUpstreamKeyAfterCreate(c.Request.Context(), d, id, in.Name, in.Group, in.GroupID, existingID); rErr == nil && resolved != nil {
+			res = resolved
+		}
+		if res != nil && res.ID > 0 && !isPlaintextAPIKey(res.Key) {
+			if revealed, revealErr := d.ChannelSvc.RevealAPIKey(c.Request.Context(), id, res.ID); revealErr == nil && isPlaintextAPIKey(revealed) {
+				res.Key = strings.TrimSpace(revealed)
+			}
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": res})
 }
@@ -904,6 +944,7 @@ func updateChannelAPIKey(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	defer invalidateChannelAPIKeysCache(id)
 	res, err := d.ChannelSvc.UpdateAPIKey(c.Request.Context(), id, keyID, connector.APIKeyUpdateRequest(in))
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
@@ -923,6 +964,8 @@ func deleteChannelAPIKey(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, fmt.Errorf("密钥 ID 无效"))
 		return
 	}
+	defer invalidateChannelAPIKeysCache(id)
+	defer deleteOHLaoRevealedAPIKeyEntry(id, keyID)
 	if err := d.ChannelSvc.DeleteAPIKey(c.Request.Context(), id, keyID); err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
@@ -1176,7 +1219,7 @@ func syncAllChannels(c *gin.Context, d *Deps) {
 		return
 	}
 	defer d.channelSyncMu.Unlock()
-	list, err := d.Channels.ListMonitorEnabled()
+	list, err := d.Channels.ForInstance(requestOwner(c)).ListMonitorEnabled()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return

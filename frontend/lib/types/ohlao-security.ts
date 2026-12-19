@@ -64,6 +64,11 @@ export interface SecurityThreatAlert {
   plain_explain: string
   action_guide: string
   target?: string
+  target_accounts?: string[]
+  source_ips?: string[]
+  sample_path?: string
+  sample_user_agent?: string
+  nginx_deny_snippet?: string
   metric_value: number
   threshold: number
   occurrence_count: number
@@ -78,13 +83,30 @@ export interface SecuritySuspiciousIPItem {
   total_hits: number
   reject_hits: number
   auth_401_hits: number
+  login_success_hits?: number
   invalid_key_hits: number
+  disabled_key_hits?: number
+  missing_key_hits?: number
+  distinct_key_count?: number
+  distinct_user_count?: number
+  matched_user_count?: number
+  disabled_target_count?: number
+  deleted_key_hits?: number
+  active_minutes?: number
+  peak_hits_per_min?: number
+  historical_usage_30d?: number
+  route_families?: string[]
+  target_accounts?: string[]
+  known_audit_users?: string[]
+  sample_path?: string
+  sample_user_agent?: string
   group_deleted_hits?: number
   model_not_allowed_hits?: number
   usage_requests: number
   ops_login_failures: number
   ops_blocked: boolean
   risk_level: SecuritySeverity
+  verdict_kind?: string
   status_label?: string
   reasons: string[]
   plain_hint: string
@@ -140,7 +162,9 @@ export interface SecurityAdminAuditItem {
 
 export interface SecurityKeyAbuseItem {
   api_key_id: number
+  api_key_name?: string
   user_id: number
+  user_email?: string
   distinct_ips: number
   requests: number
   actual_cost_usd: number

@@ -54,11 +54,14 @@ func RunScheduledSecurityGuard(ctx context.Context, d *Deps) error {
 		return nil
 	}
 	engine := buildSecurityEngine(d)
-	_, err := engine.EvaluateAndNotify(ctx, "1h", false)
+	_, err := engine.EvaluateAndNotify(ctx, "24h", false)
 	return err
 }
 
-const securityOverviewCacheTTL = 10 * time.Second
+const (
+	securityOverviewCacheTTL     = 10 * time.Second
+	securityOverviewLongCacheTTL = 45 * time.Second
+)
 
 type securityOverviewCacheEntry struct {
 	expiresAt time.Time
@@ -83,7 +86,7 @@ func invalidateSecurityOverviewCache(d *Deps) {
 }
 
 func getCachedSecurityOverview(d *Deps, windowRaw string, force bool, reqCtx context.Context) (*security.OverviewResponse, error) {
-	windowKey, _, _ := security.ParseWindow(windowRaw)
+	windowKey, _, dur := security.ParseWindow(windowRaw)
 
 	d.securityOverviewMu.Lock()
 	if !force && d.securityOverviewCache != nil {
@@ -114,7 +117,13 @@ func getCachedSecurityOverview(d *Deps, windowRaw string, force bool, reqCtx con
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	scanCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+	scanTimeout := 15 * time.Second
+	cacheTTL := securityOverviewCacheTTL
+	if dur > 24*time.Hour {
+		scanTimeout = 25 * time.Second
+		cacheTTL = securityOverviewLongCacheTTL
+	}
+	scanCtx, cancel := context.WithTimeout(baseCtx, scanTimeout)
 	overview, err := buildSecurityEngine(d).Scan(scanCtx, windowKey)
 	cancel()
 
@@ -133,7 +142,7 @@ func getCachedSecurityOverview(d *Deps, windowRaw string, force bool, reqCtx con
 			}
 		}
 		d.securityOverviewCache[windowKey] = securityOverviewCacheEntry{
-			expiresAt: now.Add(securityOverviewCacheTTL),
+			expiresAt: now.Add(cacheTTL),
 			overview:  overview,
 		}
 	}
@@ -150,7 +159,7 @@ func ohlaoSecurityOverview(c *gin.Context, d *Deps) {
 		fail(c, http.StatusServiceUnavailable, errors.New("security dependencies unavailable"))
 		return
 	}
-	window := c.DefaultQuery("window", "1h")
+	window := c.DefaultQuery("window", "24h")
 	force := c.Query("force") == "1" || strings.EqualFold(strings.TrimSpace(c.Query("force")), "true")
 	overview, err := getCachedSecurityOverview(d, window, force, c.Request.Context())
 	if err != nil {
@@ -230,7 +239,7 @@ func ohlaoScanSecurity(c *gin.Context, d *Deps) {
 	}
 	_ = c.ShouldBindJSON(&req)
 	if strings.TrimSpace(req.Window) == "" {
-		req.Window = c.DefaultQuery("window", "1h")
+		req.Window = c.DefaultQuery("window", "24h")
 	}
 	engine := buildSecurityEngine(d)
 	overview, err := engine.EvaluateAndNotify(c.Request.Context(), req.Window, req.Notify)

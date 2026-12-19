@@ -104,7 +104,7 @@ describe("KeyHubPanel & AutopilotInboxPanel", () => {
     })
 
     const onOpenChannel = vi.fn()
-    render(<KeyHubPanel onOpenChannel={onOpenChannel} />)
+    render(<KeyHubPanel sub2Enabled onOpenChannel={onOpenChannel} />)
 
     expect(await screen.findByText("MD-OLD-01")).toBeTruthy()
     expect(screen.getByText("SIX-FAST-NEW")).toBeTruthy()
@@ -403,7 +403,7 @@ describe("KeyHubPanel & AutopilotInboxPanel", () => {
               kind: "arbitrage_opportunity",
               severity: "p1",
               status: "pending",
-              title: "低价套利机会：麻豆·UF专属组",
+              title: "低价套利机会：Upstream-B·专属组",
               summary: "可前往密钥管理一键建号同步上线。",
               deep_link: "/channels/keys?channel_id=8",
               group_id: 103,
@@ -447,7 +447,7 @@ describe("KeyHubPanel & AutopilotInboxPanel", () => {
     expect(await screen.findByText(/按成本重排组内优先级/)).toBeTruthy()
     // Only priority_inverted renders 一键采纳; arbitrage_review & single_provider_alert render navigation links instead.
     expect(screen.getAllByRole("button", { name: "一键采纳" })).toHaveLength(1)
-    expect(screen.getByRole("link", { name: /去密钥管理/ })).toBeTruthy()
+    expect(screen.getByRole("button", { name: /核对并入备用池/ })).toBeTruthy()
     expect(screen.getByRole("link", { name: /去密钥池/ })).toBeTruthy()
 
     // Clicking 锁定编排 calls PUT /ohlao/autopilot/contracts/163 and optimistically removes the inverted item.

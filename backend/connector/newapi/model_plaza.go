@@ -19,22 +19,23 @@ type newapiPlazaVendor struct {
 }
 
 type newapiPlazaItem struct {
-	ModelName              string           `json:"model_name"`
-	Description            string           `json:"description"`
-	Tags                   string           `json:"tags"`
-	DisplayCategory        string           `json:"display_category"`
-	VendorID               int              `json:"vendor_id"`
-	QuotaType              json.RawMessage  `json:"quota_type"`
-	ModelRatio             float64          `json:"model_ratio"`
-	ModelPrice             float64          `json:"model_price"`
-	CompletionRatio        float64          `json:"completion_ratio"`
-	RequestPriceUnits      float64          `json:"request_price_units"`
-	RequestPriceDisplayUnit string          `json:"request_price_display_unit"`
-	EnableGroups           []string         `json:"enable_groups"`
-	SupportedEndpointTypes []string         `json:"supported_endpoint_types"`
-	BillingMode            string           `json:"billing_mode"`
-	BillingExpr            string           `json:"billing_expr"`
-	BillingUsageSchema     map[string]any   `json:"billing_usage_schema"`
+	ModelName                string           `json:"model_name"`
+	Description              string           `json:"description"`
+	Tags                     string           `json:"tags"`
+	DisplayCategory          string           `json:"display_category"`
+	VendorID                 int              `json:"vendor_id"`
+	QuotaType                json.RawMessage  `json:"quota_type"`
+	ModelRatio               float64          `json:"model_ratio"`
+	ModelPrice               float64          `json:"model_price"`
+	CompletionRatio          float64          `json:"completion_ratio"`
+	CacheRatio               float64          `json:"cache_ratio"`
+	RequestPriceUnits        float64          `json:"request_price_units"`
+	RequestPriceDisplayUnit  string           `json:"request_price_display_unit"`
+	EnableGroups             []string         `json:"enable_groups"`
+	SupportedEndpointTypes   []string         `json:"supported_endpoint_types"`
+	BillingMode              string           `json:"billing_mode"`
+	BillingExpr              string           `json:"billing_expr"`
+	BillingUsageSchema       map[string]any   `json:"billing_usage_schema"`
 	DoubaoVideoOutputPricing []map[string]any `json:"doubao_video_output_pricing"`
 }
 
@@ -56,10 +57,10 @@ func (page plazaPage) incomplete(rows int) bool {
 
 type newapiPlazaPayload struct {
 	plazaPage
-	Data        []newapiPlazaItem             `json:"data"`
-	GroupRatio  map[string]float64            `json:"group_ratio"`
-	UsableGroup map[string]json.RawMessage    `json:"usable_group"`
-	Vendors     []newapiPlazaVendor           `json:"vendors"`
+	Data        []newapiPlazaItem          `json:"data"`
+	GroupRatio  map[string]float64         `json:"group_ratio"`
+	UsableGroup map[string]json.RawMessage `json:"usable_group"`
+	Vendors     []newapiPlazaVendor        `json:"vendors"`
 }
 
 // GetModelPlaza 抓取 newapi 的模型广场（GET /api/pricing，公开接口，不需要登录态）。
@@ -67,12 +68,16 @@ func (c *Client) GetModelPlaza(ctx context.Context, ch *connector.Channel, sessi
 	site := strings.TrimRight(ch.SiteURL, "/")
 	raw, err := c.getRaw(ctx, site+"/api/pricing", nil)
 	if err != nil {
-		// 部分站点（如 llmnex）的 /api/pricing 要求登录态，公开访问返回 401。
+		// 部分站点的 /api/pricing 要求登录态，公开访问返回 401。
 		var statusErr *connector.HTTPStatusErr
-		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized && session != nil && session.AccessToken != "" {
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized && session != nil &&
+			(strings.TrimSpace(session.AccessToken) != "" || strings.TrimSpace(session.Cookie) != "") {
 			raw, err = c.getRaw(ctx, site+"/api/pricing", session)
 		}
 		if err != nil {
+			if connector.IsUnsupportedError(err) {
+				return nil, fmt.Errorf("newapi pricing (%w): %w", connector.ErrUnsupported, err)
+			}
 			return nil, fmt.Errorf("newapi pricing: %w", err)
 		}
 	}
@@ -83,6 +88,7 @@ func (c *Client) GetModelPlaza(ctx context.Context, ch *connector.Channel, sessi
 	}
 	var outer plazaPage
 	if err := json.Unmarshal(raw, &root); err != nil {
+		// 兼容 {success, data:{data:[...], group_ratio:..., vendors:...}} 的包一层结构。
 		var nested struct {
 			plazaPage
 			Message string             `json:"message"`
@@ -105,7 +111,8 @@ func (c *Client) GetModelPlaza(ctx context.Context, ch *connector.Channel, sessi
 
 	vendors := make(map[int]string, len(root.Vendors))
 	for _, vendor := range root.Vendors {
-		if vendor.ID > 0 && strings.TrimSpace(vendor.Name) != "" {
+		// NewAPI v1.0 内置厂商使用负数 vendor_id（如 -1012），不能用 vendor.ID > 0 过滤。
+		if vendor.ID != 0 && strings.TrimSpace(vendor.Name) != "" {
 			vendors[vendor.ID] = strings.TrimSpace(vendor.Name)
 		}
 	}
@@ -127,6 +134,13 @@ func (c *Client) GetModelPlaza(ctx context.Context, ch *connector.Channel, sessi
 			if group != "" {
 				groupSeen[group] = true
 			}
+			endpoints := make([]string, 0, len(item.SupportedEndpointTypes))
+			for _, ep := range item.SupportedEndpointTypes {
+				if trimmed := strings.TrimSpace(ep); trimmed != "" {
+					endpoints = append(endpoints, trimmed)
+				}
+			}
+			sort.Strings(endpoints)
 			entry := connector.ModelPlazaModel{
 				GroupName:       group,
 				Platform:        "newapi",
@@ -135,27 +149,28 @@ func (c *Client) GetModelPlaza(ctx context.Context, ch *connector.Channel, sessi
 				Vendor:          vendors[item.VendorID],
 				BillingMode:     strings.TrimSpace(item.BillingMode),
 				BillingExpr:     strings.TrimSpace(item.BillingExpr),
-				Endpoints:       append([]string{}, item.SupportedEndpointTypes...),
+				Endpoints:       endpoints,
 				Groups:          normalizePlazaGroups(item.EnableGroups),
 				ModelRatio:      item.ModelRatio,
 				CompletionRatio: item.CompletionRatio,
 				ModelPrice:      item.ModelPrice,
 				QuotaType:       plazaQuotaType(item.QuotaType),
 				Raw: map[string]any{
-					"model_name":               name,
-					"model_ratio":              item.ModelRatio,
-					"completion_ratio":         item.CompletionRatio,
-					"model_price":              item.ModelPrice,
-					"billing_mode":             item.BillingMode,
-					"billing_expr":             item.BillingExpr,
-					"billing_usage_schema":     item.BillingUsageSchema,
+					"model_name":                  name,
+					"model_ratio":                 item.ModelRatio,
+					"completion_ratio":            item.CompletionRatio,
+					"cache_ratio":                 item.CacheRatio,
+					"model_price":                 item.ModelPrice,
+					"billing_mode":                item.BillingMode,
+					"billing_expr":                item.BillingExpr,
+					"billing_usage_schema":        item.BillingUsageSchema,
 					"doubao_video_output_pricing": item.DoubaoVideoOutputPricing,
-					"request_price_units":      item.RequestPriceUnits,
-					"request_price_display_unit": item.RequestPriceDisplayUnit,
-					"tags":                     item.Tags,
-					"display_category":         item.DisplayCategory,
-					"enable_groups":            item.EnableGroups,
-					"supported_endpoint_types": item.SupportedEndpointTypes,
+					"request_price_units":         item.RequestPriceUnits,
+					"request_price_display_unit":  item.RequestPriceDisplayUnit,
+					"tags":                        item.Tags,
+					"display_category":            item.DisplayCategory,
+					"enable_groups":               item.EnableGroups,
+					"supported_endpoint_types":    item.SupportedEndpointTypes,
 				},
 			}
 			if group != "" {
@@ -185,18 +200,20 @@ func (c *Client) GetModelPlaza(ctx context.Context, ch *connector.Channel, sessi
 }
 
 // newapiGroupMeta 兼容两种 usable_group 结构：
-//   - NewAPI 新版：{"group": {"ratio": 0.35, "desc": "只支持720&1080&4k"}}
+//   - NewAPI 新版：{"group": {"ratio": 0.35, "desc": "只支持720&1080&4k"}}（ratio 可能是 "自动" 字符串）
 //   - 旧版/定制版：{"group": "分组说明"}
 func newapiGroupMeta(raw json.RawMessage) (float64, string) {
 	if len(raw) == 0 {
 		return 0, ""
 	}
 	var obj struct {
-		Ratio float64 `json:"ratio"`
-		Desc  string  `json:"desc"`
+		Ratio json.RawMessage `json:"ratio"`
+		Desc  string          `json:"desc"`
 	}
 	if err := json.Unmarshal(raw, &obj); err == nil {
-		return obj.Ratio, strings.TrimSpace(obj.Desc)
+		var ratio float64
+		_ = json.Unmarshal(obj.Ratio, &ratio)
+		return ratio, strings.TrimSpace(obj.Desc)
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
@@ -205,7 +222,8 @@ func newapiGroupMeta(raw json.RawMessage) (float64, string) {
 	return 0, ""
 }
 
-func normalizePlazaGroups(values []string) []string {	out := make([]string, 0, len(values))
+func normalizePlazaGroups(values []string) []string {
+	out := make([]string, 0, len(values))
 	seen := map[string]bool{}
 	for _, value := range values {
 		value = strings.TrimSpace(value)

@@ -411,6 +411,8 @@ type activeGroupKeySource struct {
 }
 
 type sub2RecentUsageRow struct {
+	UpstreamRequestID  string
+	UpstreamModel      string
 	AccountID          int64
 	GroupID            int64
 	InternalUser       bool
@@ -436,7 +438,7 @@ func buildOHLaoRealModelPricingSnapshot(
 	rates ohlaoRealPricingExchangeRates,
 	forceSync bool,
 ) (ohlaoRealModelPricingSnapshot, error) {
-	allChannels, err := d.Channels.List()
+	allChannels, err := d.Channels.ForInstance("main").List()
 	if err != nil {
 		return ohlaoRealModelPricingSnapshot{}, err
 	}
@@ -630,14 +632,11 @@ func loadSub2AccountLatestUsageTimes(ctx context.Context, db *sql.DB, accountIDs
 	if db == nil || len(accountIDs) == 0 {
 		return out, nil
 	}
-	rows, err := db.QueryContext(ctx, `
-		SELECT account_id, MAX(created_at) AS last_used_at
-		FROM usage_logs
-		WHERE account_id = ANY($1)
-		  AND total_cost > 0
-		  AND created_at >= $2
-		GROUP BY account_id
-	`, pq.Array(accountIDs), since)
+	uniqueIDs := dedupePositiveAccountIDs(accountIDs)
+	if len(uniqueIDs) == 0 {
+		return out, nil
+	}
+	rows, err := db.QueryContext(ctx, loadSub2AccountLatestUsageTimesSQL, pq.Array(uniqueIDs), since)
 	if err != nil {
 		return nil, err
 	}
@@ -650,6 +649,36 @@ func loadSub2AccountLatestUsageTimes(ctx context.Context, db *sql.DB, accountIDs
 		}
 	}
 	return out, rows.Err()
+}
+
+const loadSub2AccountLatestUsageTimesSQL = `
+	SELECT a.id AS account_id, u.created_at AS last_used_at
+	FROM unnest($1::bigint[]) AS a(id)
+	CROSS JOIN LATERAL (
+		SELECT created_at
+		FROM usage_logs
+		WHERE account_id = a.id
+		  AND created_at >= $2
+		  AND total_cost > 0
+		ORDER BY created_at DESC
+		LIMIT 1
+	) u
+`
+
+func dedupePositiveAccountIDs(accountIDs []int64) []int64 {
+	seen := make(map[int64]struct{}, len(accountIDs))
+	out := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 func buildActiveGroupKeySources(items []ohlaoRateMonitorItem, lastUsedByAccount map[int64]time.Time) map[uint]map[string][]*activeGroupKeySource {
@@ -752,7 +781,7 @@ func loadLocalChannelUsageSampleFallback(
 			c = r.ActualCost
 		}
 		out = append(out, connector.UsageRecord{
-			UpstreamID: r.UpstreamUsageID,
+			UpstreamID: r.UpstreamUsageID, RequestID: r.RequestID, Model: r.Model,
 			APIKeyID:   r.APIKeyID,
 			ActualCost: r.ActualCost,
 			Cost:       c,
@@ -773,9 +802,17 @@ func loadSub2RecentRowsForAccounts(
 	if db == nil || len(accountIDs) == 0 || limit <= 0 {
 		return nil, nil
 	}
+	reqIDExpr := "''"
+	if ulExists, ulReadable, ulTable, ulErr := probeSub2TableColumns(ctx, db, "usage_logs", "upstream_request_id"); ulErr == nil && ulTable && ulExists["upstream_request_id"] {
+		if !ulReadable["upstream_request_id"] {
+			return nil, errors.New("主站数据库只读权限不足：缺少 usage_logs(upstream_request_id) 的 SELECT 权限")
+		}
+		reqIDExpr = "COALESCE(upstream_request_id::text, '')"
+	}
 	rows, err := db.QueryContext(ctx, `
 		SELECT
 			account_id,
+			`+reqIDExpr+`, COALESCE(NULLIF(BTRIM(upstream_model),''),model,''),
 			COALESCE(group_id, 0),
 			EXISTS (SELECT 1 FROM users u WHERE u.id = usage_logs.user_id AND lower(coalesce(u.email, '')) = ANY($5)),
 			subscription_id IS NOT NULL,
@@ -816,7 +853,7 @@ func loadSub2RecentRowsForAccounts(
 	for rows.Next() {
 		var r sub2RecentUsageRow
 		if scanErr := rows.Scan(
-			&r.AccountID,
+			&r.AccountID, &r.UpstreamRequestID, &r.UpstreamModel,
 			&r.GroupID,
 			&r.InternalUser,
 			&r.Subscription,
@@ -892,75 +929,49 @@ func pairUpstreamWithSub2Rows(upRecs []connector.UsageRecord, subRows []sub2Rece
 	if len(upRecs) == 0 || len(subRows) == 0 {
 		return nil
 	}
-	type pairCandidate struct {
-		uIdx int
-		sIdx int
-		diff time.Duration
-	}
-	candidates := make([]pairCandidate, 0, len(upRecs)*2)
-	for i, u := range upRecs {
-		if u.CreatedAt.IsZero() {
-			continue
-		}
-		for j, s := range subRows {
-			if s.CreatedAt.IsZero() {
+	// Reserve unique request IDs first. Count both sides of each remaining
+	// match before selecting anything: greedy removal hides competition.
+	type choice struct{ count, index int }
+	picked := make([]int, len(upRecs))
+	used := make([]bool, len(subRows))
+	for _, exact := range []bool{true, false} {
+		up := make([]choice, len(upRecs))
+		sub := make([]int, len(subRows))
+		for i, u := range upRecs {
+			if picked[i] != 0 || u.CreatedAt.IsZero() {
 				continue
 			}
-			d := u.CreatedAt.Sub(s.CreatedAt)
-			if d < 0 {
-				d = -d
-			}
-			if d <= maxSkew {
-				candidates = append(candidates, pairCandidate{uIdx: i, sIdx: j, diff: d})
-			}
-		}
-	}
-	if len(candidates) > 0 {
-		sort.SliceStable(candidates, func(i, j int) bool {
-			if candidates[i].diff != candidates[j].diff {
-				return candidates[i].diff < candidates[j].diff
-			}
-			if candidates[i].uIdx != candidates[j].uIdx {
-				return candidates[i].uIdx < candidates[j].uIdx
-			}
-			return candidates[i].sIdx < candidates[j].sIdx
-		})
-		usedU := make([]bool, len(upRecs))
-		usedS := make([]bool, len(subRows))
-		picked := make([]pairCandidate, 0, len(upRecs))
-		for _, c := range candidates {
-			// Timestamps alone cannot distinguish concurrent, equally close requests.
-			// Do not turn an arbitrary attribution into an actionable measured cost.
-			ambiguous := false
-			for _, other := range candidates {
-				if other.diff == c.diff && other != c && (other.uIdx == c.uIdx || other.sIdx == c.sIdx) {
-					ambiguous = true
-					break
+			for j, s := range subRows {
+				if used[j] || s.CreatedAt.IsZero() || u.CreatedAt.Sub(s.CreatedAt).Abs() > maxSkew {
+					continue
 				}
+				uid, sid := strings.TrimSpace(u.RequestID), strings.TrimSpace(s.UpstreamRequestID)
+				if uid != "" && sid != "" {
+					if !exact || uid != sid {
+						continue
+					}
+				} else if exact || (u.Model != "" && s.UpstreamModel != "" && u.Model != s.UpstreamModel) {
+					continue
+				}
+				up[i].count++
+				up[i].index = j
+				sub[j]++
 			}
-			if ambiguous {
-				continue
-			}
-			if usedU[c.uIdx] || usedS[c.sIdx] {
-				continue
-			}
-			usedU[c.uIdx] = true
-			usedS[c.sIdx] = true
-			picked = append(picked, c)
 		}
-		if len(picked) > 0 {
-			sort.SliceStable(picked, func(i, j int) bool {
-				return picked[i].uIdx < picked[j].uIdx
-			})
-			out := make([]matchedUsagePair, 0, len(picked))
-			for _, p := range picked {
-				out = append(out, matchedUsagePair{up: upRecs[p.uIdx], sub: subRows[p.sIdx]})
+		for i, c := range up {
+			if c.count == 1 && sub[c.index] == 1 {
+				picked[i] = c.index + 1
+				used[c.index] = true
 			}
-			return out
 		}
 	}
-
-	return nil
+	var out []matchedUsagePair
+	for i, j := range picked {
+		if j > 0 {
+			out = append(out, matchedUsagePair{up: upRecs[i], sub: subRows[j-1]})
+		}
+	}
+	return out
 }
 
 func sampleActiveGroupsLatest50(
@@ -1137,7 +1148,7 @@ func sampleActiveGroupsLatest50(
 						winStart = sinceFloor
 					}
 					subRows, err := loadSub2RecentRowsForAccounts(sampleCtx, sub2DB, src.AccountIDs, winStart, tMax.Add(30*time.Second), len(upRecs)*2+20)
-					if err != nil || len(subRows) == 0 {
+					if err != nil || len(subRows) == 0 || len(subRows) == len(upRecs)*2+20 { // Truncation prevents proving uniqueness.
 						complete = false
 						continue
 					}

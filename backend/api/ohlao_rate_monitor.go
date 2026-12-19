@@ -36,7 +36,7 @@ func collectOHLaoRateMonitorSnapshot(ctx context.Context, d *Deps, channelIDs ma
 		return ohlaoRateMonitorSnapshot{}, err
 	}
 	markOHLaoRateGuardExemptions(accounts, exemptAccounts)
-	channels, err := d.Channels.List()
+	channels, err := d.Channels.ForInstance("main").List()
 	if err != nil {
 		return ohlaoRateMonitorSnapshot{}, err
 	}
@@ -142,7 +142,7 @@ func SyncOHLaoAdaptiveAccountCostLedger(ctx context.Context, d *Deps) error {
 	if err != nil {
 		return err
 	}
-	channels, err := d.Channels.List()
+	channels, err := d.Channels.ForInstance("main").List()
 	if err != nil {
 		return err
 	}
@@ -498,7 +498,7 @@ func ohlaoInternalUserEmails() []string {
 	if fromEnv := parseInternalUserEmailsEnv(); len(fromEnv) > 0 {
 		return fromEnv
 	}
-	return []string{"7066237@qq.com"}
+	return []string{}
 }
 
 func isOHLaoLocalPoolBaseURL(raw string) bool {

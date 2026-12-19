@@ -34,6 +34,7 @@ type Scheduler struct {
 	opsDB             *gorm.DB
 	adaptiveStates    *storage.AdaptiveDispatchStates
 	adaptive          *dispatch.Service
+	adaptiveMu        sync.Mutex
 	adaptiveWriter    sub2api.Writer
 	adaptiveProber    dispatch.AccountProber
 	dispatcher        *notify.Dispatcher
@@ -50,6 +51,9 @@ type Scheduler struct {
 	autopilot         func(context.Context) error
 	autopilotMu       sync.Mutex
 	autopilotBusy     bool
+	ownedSiteProbe     func(context.Context) error
+	ownedSiteProbeMu   sync.Mutex
+	ownedSiteProbeBusy bool
 	digestFn          func(context.Context, string) error
 	morningDigestCron string
 	eveningDigestCron string
@@ -155,6 +159,14 @@ func (s *Scheduler) ConfigureAutopilot(fn func(context.Context) error) {
 	s.autopilot = fn
 }
 
+// ConfigureOwnedSiteProbe registers periodic health probing for enabled OwnedSites.
+func (s *Scheduler) ConfigureOwnedSiteProbe(fn func(context.Context) error) {
+	if s == nil {
+		return
+	}
+	s.ownedSiteProbe = fn
+}
+
 // ConfigureDigest registers scheduled morning duty digest and evening business digest dispatches.
 func (s *Scheduler) ConfigureDigest(morningCron, eveningCron string, fn func(context.Context, string) error) {
 	if s == nil {
@@ -248,6 +260,11 @@ func (s *Scheduler) Start() error {
 			return err
 		}
 	}
+	if s.ownedSiteProbe != nil {
+		if _, err := s.cron.AddFunc("40 */5 * * * *", s.runOwnedSiteProbe); err != nil {
+			return err
+		}
+	}
 	if s.digestFn != nil {
 		if s.morningDigestCron != "" {
 			if _, err := s.cron.AddFunc(s.morningDigestCron, func() { s.runDigest("morning") }); err != nil {
@@ -295,9 +312,17 @@ func (s *Scheduler) runAdaptive() {
 	if s.adaptive == nil || !s.cfg.Adaptive.Enabled {
 		return
 	}
+	if !s.adaptiveMu.TryLock() {
+		return
+	}
+	defer s.adaptiveMu.Unlock()
+
 	timeout := time.Duration(s.cfg.Adaptive.RunTimeoutSeconds) * time.Second
 	if timeout <= 0 {
-		timeout = 8 * time.Second
+		timeout = 25 * time.Second
+	}
+	if s.cfg.Adaptive.HalfOpenProbeEnabled && timeout < 25*time.Second {
+		timeout = 25 * time.Second
 	}
 	ctx, cancel := s.newJobContext(timeout)
 	defer cancel()
@@ -326,6 +351,29 @@ func (s *Scheduler) runAutopilot() {
 	defer cancel()
 	if err := s.autopilot(ctx); err != nil && s.log != nil {
 		s.log.Warn("autopilot scheduled run failed", "err", err)
+	}
+}
+
+func (s *Scheduler) runOwnedSiteProbe() {
+	if s.ownedSiteProbe == nil {
+		return
+	}
+	s.ownedSiteProbeMu.Lock()
+	if s.ownedSiteProbeBusy {
+		s.ownedSiteProbeMu.Unlock()
+		return
+	}
+	s.ownedSiteProbeBusy = true
+	s.ownedSiteProbeMu.Unlock()
+	defer func() {
+		s.ownedSiteProbeMu.Lock()
+		s.ownedSiteProbeBusy = false
+		s.ownedSiteProbeMu.Unlock()
+	}()
+	ctx, cancel := s.newJobContext(30 * time.Second)
+	defer cancel()
+	if err := s.ownedSiteProbe(ctx); err != nil && s.log != nil {
+		s.log.Warn("owned site probe scheduled run failed", "err", err)
 	}
 }
 
@@ -599,10 +647,25 @@ func (s *Scheduler) runRetention() {
 
 	if r.DispatchEventsDays > 0 && s.adaptiveStates != nil {
 		cutoff := now.AddDate(0, 0, -r.DispatchEventsDays)
-		if n, err := s.adaptiveStates.DeleteEventsBefore(context.Background(), cutoff); err != nil {
+		ctx, cancel := s.newJobContext(2 * time.Minute)
+		n, err := s.adaptiveStates.DeleteEventsBefore(ctx, cutoff)
+		cancel()
+		if err != nil {
 			s.log.Warn("retention adaptive_dispatch_events failed", "err", err)
 		} else if n > 0 {
 			s.log.Info("retention adaptive_dispatch_events deleted", "rows", n, "before", cutoff)
+		}
+	}
+
+	if s.opsDB != nil {
+		ctx, cancel := s.newJobContext(3 * time.Minute)
+		deleted, err := storage.RunRetentionMaintenance(ctx, s.opsDB, now)
+		cancel()
+		if err != nil {
+			s.log.Warn("retention operational maintenance partial failure", "err", err)
+		}
+		if len(deleted) > 0 {
+			s.log.Info("retention operational maintenance completed", "deleted", deleted)
 		}
 	}
 }

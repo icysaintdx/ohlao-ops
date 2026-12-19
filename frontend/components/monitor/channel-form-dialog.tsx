@@ -28,7 +28,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import type { Channel, ChannelType, CredentialMode, RechargeMultiplierMode } from "@/lib/api-types"
+import type { Channel, ChannelType, ChannelWalletDupWarning, CredentialMode, RechargeMultiplierMode } from "@/lib/api-types"
 import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { useCaptchaConfigs } from "@/lib/queries"
@@ -40,6 +40,19 @@ interface ChannelFormDialogProps {
   onOpenChange: (v: boolean) => void
   /** 编辑模式时传入；为空表示新增 */
   channel?: Channel | null
+  /** 仅手动单条新建成功时回调，用于列表定位与高亮 */
+  onCreated?: (created: Channel) => void
+}
+
+export function formatRatePreviewValue(value: number, maxDecimals = 6): string {
+  if (!Number.isFinite(value)) return "0.00"
+  const factor = 10 ** maxDecimals
+  const rounded = Math.round(value * factor) / factor
+  return rounded.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: maxDecimals,
+    useGrouping: false,
+  })
 }
 
 /**
@@ -56,6 +69,7 @@ interface FormState {
   external_recharge_url: string
   usage_stats_path: string
   url_aliases: string
+  assigned_key_ids: string
   username: string
   sort_order: string
   password: string
@@ -75,6 +89,8 @@ interface FormState {
   sub2api_refresh_token: string
   // 微象（未象AI）：只有一把 yz_ 开头的开放 API 密钥，没有访问令牌和分组倍率
   weixiang_api_key: string
+  // Ollama Cloud：官方 API Key（Bearer），仅采集 /api/balance
+  ollama_api_key: string
 
   balance_threshold: string
   recharge_multiplier: string
@@ -111,6 +127,7 @@ function initialState(c?: Channel | null): FormState {
     external_recharge_url: c?.external_recharge_url ?? "",
     usage_stats_path: c?.usage_stats_path ?? (c?.type === "newapi" ? "/api/log/self/stat" : ""),
     url_aliases: (c?.url_aliases ?? []).join("\n"),
+    assigned_key_ids: (c?.assigned_key_ids ?? []).join(", "),
     username: c?.username ?? "",
     sort_order: c?.sort_order != null ? String(c.sort_order) : "1",
     password: "",
@@ -126,6 +143,7 @@ function initialState(c?: Channel | null): FormState {
     sub2api_access_token: "",
     sub2api_refresh_token: "",
     weixiang_api_key: "",
+    ollama_api_key: "",
     balance_threshold: c?.balance_threshold != null ? String(c.balance_threshold) : "0",
     recharge_multiplier: c?.recharge_multiplier != null ? String(c.recharge_multiplier) : "",
     recharge_multiplier_mode: rechargeMultiplierMode,
@@ -151,6 +169,11 @@ function buildTokenCredential(form: FormState): string {
   if ((form.type === "weixiang" || form.type === "kunzai")) {
     return JSON.stringify({
       api_key: normalizeSecretInput(form.weixiang_api_key),
+    })
+  }
+  if (form.type === "ollama") {
+    return JSON.stringify({
+      api_key: normalizeSecretInput(form.ollama_api_key),
     })
   }
   if (form.type === "newapi") {
@@ -210,12 +233,14 @@ function normalizeURLAliasLines(value: string): string[] {
   return aliases
 }
 
-export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDialogProps) {
+export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: ChannelFormDialogProps) {
   const [form, setForm] = useState<FormState>(() => initialState(channel))
   const [submitting, setSubmitting] = useState(false)
   const [testingConnection, setTestingConnection] = useState(false)
   const [testingLogin, setTestingLogin] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [dupWarnings, setDupWarnings] = useState<ChannelWalletDupWarning[]>([])
+  const [dupSignature, setDupSignature] = useState("")
   const refresh = useTriggerRefresh()
   const captchas = useCaptchaConfigs(open)
 
@@ -224,11 +249,17 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
     if (open) {
       setForm(initialState(channel))
       setError(null)
+      setDupWarnings([])
+      setDupSignature("")
     }
   }, [open, channel])
 
   const isEdit = !!channel
   const isTokenMode = form.credential_mode === "token"
+  const isTokenOnlyType =
+    form.type === "weixiang" || form.type === "ollama" || form.type === "kunzai"
+  const directKey = isTokenOnlyType || (isTokenMode &&
+    (form.type === "newapi" ? form.newapi_token_kind : form.sub2api_token_kind) === "api_key")
   const supportsSubscription = form.type === "sub2api"
   const typeChanged = isEdit && form.type !== channel?.type
   // 编辑模式下，若 credential_mode 没变，token / password 都可以留空表示不修改。
@@ -265,6 +296,13 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         const shouldSendCredential = !isEdit || modeChanged || typeChanged || !!apiKey
         if (!apiKey && shouldSendCredential) {
           throw new Error(form.type === "kunzai" ? "请填写昆仔 API Key" : "微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
+        }
+        if (shouldSendCredential) tokenCredential = buildTokenCredential(form)
+      } else if (form.type === "ollama") {
+        const apiKey = form.ollama_api_key.trim()
+        const shouldSendCredential = !isEdit || modeChanged || typeChanged || !!apiKey
+        if (!apiKey && shouldSendCredential) {
+          throw new Error("Ollama Cloud 免登录模式必须填写官方 API Key")
         }
         if (shouldSendCredential) tokenCredential = buildTokenCredential(form)
       } else if (form.type === "newapi") {
@@ -410,8 +448,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
     }
   }
 
-  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault()
+  async function submitChannel(opts?: { forceMonitorDisabled?: boolean; disableOtherIDs?: number[]; skipDupCheck?: boolean }) {
     setError(null)
     setSubmitting(true)
     try {
@@ -445,6 +482,12 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
       }
       const loginExtraParams = isTokenMode ? "" : form.login_extra_params.trim()
       const urlAliases = normalizeURLAliasLines(form.url_aliases)
+      const ids = directKey ? [] : form.assigned_key_ids.trim().split(/[，,\s]+/).filter(Boolean)
+      if (ids.some((id) => !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) ||
+          (!directKey && form.assigned_key_ids.trim() && ids.length === 0)) {
+        throw new Error("请填写上游 Key 的数字 ID，多个 ID 用逗号分隔")
+      }
+      const assignedKeyIDs = [...new Set(ids.map(Number))]
       if (loginExtraParams) {
         let parsed: unknown
         try {
@@ -465,6 +508,12 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           const apiKey = form.weixiang_api_key.trim()
           if (!isEdit || modeChanged || typeChanged || apiKey) {
             if (!apiKey) throw new Error(form.type === "kunzai" ? "请填写昆仔 API Key" : "微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
+            tokenCredential = buildTokenCredential(form)
+          }
+        } else if (form.type === "ollama") {
+          const apiKey = form.ollama_api_key.trim()
+          if (!isEdit || modeChanged || typeChanged || apiKey) {
+            if (!apiKey) throw new Error("Ollama Cloud 免登录模式必须填写官方 API Key")
             tokenCredential = buildTokenCredential(form)
           }
         } else if (form.type === "newapi") {
@@ -524,6 +573,44 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         }
       }
 
+      const effectiveMonitorEnabled = opts?.forceMonitorDisabled ? false : form.monitor_enabled
+      const checkSig = JSON.stringify([
+        channel?.id ?? 0,
+        form.type,
+        form.site_url.trim(),
+        urlAliases,
+        form.username.trim(),
+        form.credential_mode,
+        tokenCredential ? "has-token" : "",
+      ])
+      if (!opts?.skipDupCheck && effectiveMonitorEnabled && checkSig !== dupSignature) {
+        try {
+          const checkRes = await apiFetch<{ warnings?: ChannelWalletDupWarning[] }>("/channels/check-duplicate-wallet", {
+            method: "POST",
+            body: JSON.stringify({
+              exclude_channel_id: channel?.id ?? 0,
+              type: form.type,
+              site_url: form.site_url,
+              url_aliases: urlAliases,
+              username: form.username,
+              credential_mode: form.credential_mode,
+              token_credential: isTokenMode ? tokenCredential : "",
+            }),
+          })
+          const found = checkRes?.warnings ?? []
+          if (found.length > 0) {
+            setDupWarnings(found)
+            setDupSignature(checkSig)
+            return
+          }
+          setDupWarnings([])
+          setDupSignature(checkSig)
+        } catch {
+          // Non-blocking: do not break channel save if local duplicate check fails unexpectedly.
+        }
+      }
+
+      let createdChannel: Channel | null = null
       if (isEdit) {
         const body: Record<string, unknown> = {
           name: form.name,
@@ -532,6 +619,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           external_recharge_url: externalRechargeURL,
           usage_stats_path: form.type === "newapi" ? form.usage_stats_path.trim() : "",
           url_aliases: urlAliases,
+          assigned_key_ids: assignedKeyIDs,
           username: form.username,
           sort_order: sortOrder,
           credential_mode: form.credential_mode,
@@ -542,7 +630,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           discount_rate: discountRate,
           quota_cny_rate: quotaCNYRate ?? 0,
           non_beijing_day_reset: form.non_beijing_day_reset,
-          monitor_enabled: form.monitor_enabled,
+          monitor_enabled: effectiveMonitorEnabled,
           turnstile_enabled: !isTokenMode && form.turnstile_enabled,
           ignore_announcements: form.ignore_announcements,
           subscription_enabled: supportsSubscription && form.subscription_enabled,
@@ -556,7 +644,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           body: JSON.stringify(body),
         })
       } else {
-        await apiFetch(`/channels`, {
+        createdChannel = await apiFetch<Channel>(`/channels`, {
           method: "POST",
           body: JSON.stringify({
             name: form.name,
@@ -565,6 +653,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             external_recharge_url: externalRechargeURL,
             usage_stats_path: form.type === "newapi" ? form.usage_stats_path.trim() : "",
             url_aliases: urlAliases,
+            assigned_key_ids: assignedKeyIDs,
             username: form.username,
             sort_order: sortOrder,
             credential_mode: form.credential_mode,
@@ -577,7 +666,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             discount_rate: discountRate,
             ...(quotaCNYRate !== undefined ? { quota_cny_rate: quotaCNYRate } : {}),
             non_beijing_day_reset: form.non_beijing_day_reset,
-            monitor_enabled: form.monitor_enabled,
+            monitor_enabled: effectiveMonitorEnabled,
             turnstile_enabled: !isTokenMode && form.turnstile_enabled,
             ignore_announcements: form.ignore_announcements,
             subscription_enabled: supportsSubscription && form.subscription_enabled,
@@ -586,7 +675,19 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           }),
         })
       }
+      if (opts?.disableOtherIDs && opts.disableOtherIDs.length > 0) {
+        await Promise.all(
+          opts.disableOtherIDs.map((otherID) =>
+            apiFetch(`/channels/${otherID}/disable`, { method: "POST" }).catch(() => null),
+          ),
+        )
+        toast.success("已保存当前渠道并暂停重复钱包渠道监控（历史账务与绑定均保留）")
+      }
+      setDupWarnings([])
       onOpenChange(false)
+      if (createdChannel && onCreated) {
+        onCreated(createdChannel)
+      }
       refresh()
     } catch (e) {
       const err = e as Error
@@ -594,6 +695,11 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
     } finally {
       setSubmitting(false)
     }
+  }
+
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    void submitChannel()
   }
 
   return (
@@ -644,10 +750,20 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                     setForm({
                       ...form,
                       type: v as ChannelType,
-                      // 微象只有 yz_ 开放 API 密钥，不存在账号密码登录
-                      site_url: v === "kunzai" ? "https://api.lk888.ai" : form.type === "kunzai" ? "" : form.site_url,
+// 微象、昆仔与 Ollama Cloud 仅支持 API Key 免登录模式
+                      site_url:
+                        v === "kunzai"
+                          ? "https://api.lk888.ai"
+                          : v === "ollama" && !form.site_url.trim()
+                            ? "https://ollama.com"
+                            : form.type === "kunzai"
+                              ? ""
+                              : form.site_url,
                       weixiang_api_key: "",
-                      credential_mode: v === "weixiang" || v === "kunzai" ? "token" : form.credential_mode,
+                      credential_mode:
+                        v === "weixiang" || v === "ollama" || v === "kunzai"
+                          ? "token"
+                          : form.credential_mode,
                       usage_stats_path:
                         v === "newapi" && !form.usage_stats_path ? "/api/log/self/stat" : form.usage_stats_path,
                     })
@@ -661,7 +777,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                     <SelectItem value="sub2api">Sub2API</SelectItem>
                     <SelectItem value="newapi">NewAPI</SelectItem>
                     <SelectItem value="weixiang">微象（未象AI）</SelectItem>
-                    <SelectItem value="kunzai">昆仔 AI（LK888）</SelectItem>
+<SelectItem value="kunzai">昆仔 AI（LK888）</SelectItem>
+                    <SelectItem value="ollama">Ollama Cloud（官方云余额）</SelectItem>
                   </SelectContent>
                 </Select>
                 {typeChanged ? (
@@ -677,7 +794,13 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                 <Label htmlFor="site_url">连接器地址</Label>
                 <Input
                   id="site_url"
-                  placeholder={form.type === "newapi" ? "https://example.com/newapi-monitor" : "https://example.com"}
+                  placeholder={
+                    form.type === "ollama"
+                      ? "https://ollama.com"
+                      : form.type === "newapi"
+                        ? "https://example.com/newapi-monitor"
+                        : "https://example.com"
+                  }
                   value={form.site_url}
                   onChange={(e) => setForm({ ...form, site_url: e.target.value })}
                   required
@@ -764,15 +887,21 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
               <div className="grid grid-cols-1 gap-2 rounded-lg border border-border bg-background/70 p-1 sm:grid-cols-2">
                 <button
                   type="button"
-                  disabled={submitting || form.type === "weixiang"}
-                  title={form.type === "weixiang" ? "微象站点没有账号密码登录，只能用 yz_ 开放 API 密钥" : undefined}
+                  disabled={submitting || isTokenOnlyType}
+                  title={
+                    form.type === "ollama"
+                      ? "Ollama Cloud 仅支持官方 API Key（Bearer）免登录监控"
+                      : form.type === "weixiang"
+                        ? "微象站点没有账号密码登录，只能用 yz_ 开放 API 密钥"
+                        : undefined
+                  }
                   onClick={() => setForm({ ...form, credential_mode: "password" })}
                   className={cn(
                     "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
                     !isTokenMode
                       ? "bg-foreground text-background"
                       : "text-muted-foreground hover:bg-muted",
-                    (form.type === "weixiang" || form.type === "kunzai") && "cursor-not-allowed opacity-40",
+isTokenOnlyType && "cursor-not-allowed opacity-40",
                   )}
                 >
                   账号密码
@@ -792,11 +921,15 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                 </button>
               </div>
               <p className="text-[0.75rem] text-muted-foreground">
-                {form.type === "kunzai" ? "仅同步密钥可访问的模型清单。余额、价格和分组倍率暂不可用。" : form.type === "weixiang"
-                  ? "微象（未象AI）自研站没有访问令牌和分组倍率，只需一把 yz_ 开头的开放 API 密钥：用它抓型号清单（含单价）和钱包余额。"
-                  : isTokenMode
-                    ? "支持直接填写 API Key (sk-...)、NewAPI 系统访问令牌或已登录 Cookie/JWT，0 登录会话不触发登录频率限制。"
-                    : "提供账号密码，系统自动登录并复用缓存会话；可能需要配合打码 provider。"}
+{form.type === "kunzai"
+                  ? "仅同步密钥可访问的模型清单。余额、价格和分组倍率暂不可用。"
+                  : form.type === "ollama"
+                    ? "Ollama Cloud 官方接口仅需 Bearer API Key，通过 GET /api/balance 监控套餐额度与充值包余额，不虚构消费记录、不把周期重置误记为充值。"
+                    : form.type === "weixiang"
+                      ? "微象（未象AI）自研站没有访问令牌和分组倍率，只需一把 yz_ 开头的开放 API 密钥：用它抓型号清单（含单价）和钱包余额。"
+                      : isTokenMode
+                        ? "支持直接填写 API Key (sk-...)、NewAPI 系统访问令牌或已登录 Cookie/JWT，0 登录会话不触发登录频率限制。"
+                        : "提供账号密码，系统自动登录并复用缓存会话；可能需要配合打码 provider。"}
               </p>
             </div>
 
@@ -898,7 +1031,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                         </button>
                       </div>
                     </div>
-                  ) : (form.type === "weixiang" || form.type === "kunzai") ? null : (
+) : isTokenOnlyType ? null : (
                     <div className="space-y-1.5">
                       <Label>免登录鉴权方式</Label>
                       <div className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-background/70 p-1">
@@ -1017,13 +1150,50 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                       </div>
                     </div>
                   )
-                ) : form.type === "kunzai" ? (
+) : form.type === "kunzai" ? (
                   <div className="space-y-1.5">
                     <Label htmlFor="kunzai-api-key">昆仔 API Key</Label>
-                    <Input id="kunzai-api-key" type="password" autoComplete="off"
-                      placeholder={isEdit && !typeChanged && channel?.token_kind === "api_key" ? "已配置，留空不修改" : "请输入有模型读取权限的 API Key"}
-                      value={form.weixiang_api_key} disabled={submitting}
-                      onChange={(event) => setForm({ ...form, weixiang_api_key: event.target.value })} />
+                    <Input
+                      id="kunzai-api-key"
+                      type="password"
+                      autoComplete="off"
+                      placeholder={
+                        isEdit && !typeChanged && channel?.token_kind === "api_key"
+                          ? "已配置，留空不修改"
+                          : "请输入有模型读取权限的 API Key"
+                      }
+                      value={form.weixiang_api_key}
+                      disabled={submitting}
+                      onChange={(event) =>
+                        setForm({ ...form, weixiang_api_key: event.target.value })
+                      }
+                    />
+                  </div>
+                ) : form.type === "ollama" ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <Label htmlFor="ollama-api-key">Ollama Cloud API Key</Label>
+                      <span className="text-[0.75rem] text-muted-foreground">
+                        ollama.com/settings/keys 创建
+                      </span>
+                    </div>
+                    <Input
+                      id="ollama-api-key"
+                      type="password"
+                      placeholder={
+                        isEdit && channel?.token_kind === "api_key"
+                          ? "已配置 API Key，留空不修改；填写则覆盖"
+                          : "粘贴 Ollama Cloud API Key（通过 GET /api/balance 监控余额）"
+                      }
+                      value={form.ollama_api_key}
+                      onChange={(e) => setForm({ ...form, ollama_api_key: e.target.value })}
+                      className="font-mono text-xs"
+                      disabled={submitting}
+                    />
+                    <p className="text-[0.75rem] leading-5 text-muted-foreground">
+                      连接器地址默认填 <span className="font-mono">https://ollama.com</span>
+                      （填写 <span className="font-mono">/api</span> 或 <span className="font-mono">/v1</span> 后缀也会自动归一化到 <span className="font-mono">/api/balance</span>）。
+                    </p>
                   </div>
                 ) : form.type === "weixiang" ? (
                   <div className="space-y-1.5">
@@ -1118,6 +1288,23 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             )}
           </div>
 
+          {!directKey && (
+            <div className="space-y-1.5">
+              <Label htmlFor="assigned-key-ids">本站管理的 Key ID（选填）</Label>
+              <Input
+                id="assigned-key-ids"
+                value={form.assigned_key_ids}
+                placeholder="例如 12, 35"
+                onChange={(e) => setForm({ ...form, assigned_key_ids: e.target.value })}
+                disabled={submitting}
+                aria-describedby="assigned-key-help"
+              />
+              <p id="assigned-key-help" className="text-xs text-muted-foreground">
+                共用上游账号时，两站分别填写不同的数字 ID。留空管理整个账号的 Key。钱包和账号限额仍共享。
+              </p>
+            </div>
+          )}
+
           {/* 区块三：计费参数与监控开关（桌面端双栏对齐） */}
           <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2">
             <div className="space-y-3">
@@ -1140,7 +1327,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                   <Input
                     id="channel-discount-rate"
                     type="number"
-                    step="0.01"
+                    step="any"
                     min="0.01"
                     max="2"
                     placeholder="默认 1（如 0.7 为七折）"
@@ -1187,7 +1374,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                 <Input
                   id="channel-quota-cny-rate"
                   type="number"
-                  step="0.01"
+                  step="any"
                   min="0.001"
                   max="100"
                   placeholder="留空 = 跟随全局默认（默认 1.0 RMB）"
@@ -1201,7 +1388,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                     const baseRate = Number.isFinite(base) && base > 0 ? base : 1
                     const discount = Number(form.discount_rate.trim())
                     const effDiscount = Number.isFinite(discount) && discount > 0 ? discount : 1
-                    return `实付 ¥${(baseRate * effDiscount).toFixed(2)} / 刀（按 1 刀 = ¥${baseRate.toFixed(2)} × 折扣 ${effDiscount.toFixed(2)} 自动换算真实上游价格）。`
+                    return `实付 ¥${formatRatePreviewValue(baseRate * effDiscount)} / 刀（按 1 刀 = ¥${formatRatePreviewValue(baseRate)} × 折扣 ${formatRatePreviewValue(effDiscount)} 自动换算真实上游价格）。`
                   })()}
                 </p>
               </div>
@@ -1326,6 +1513,63 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
               ) : null}
             </div>
           </div>
+
+          {dupWarnings.length > 0 ? (
+            <div role="alert" className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs">
+              <p className="font-medium text-foreground">
+                检测到可能重复监控同一上游钱包（历史账务与主站绑定均不受影响）：
+              </p>
+              <ul className="space-y-1 text-muted-foreground">
+                {dupWarnings.map((w) => (
+                  <li key={`${w.channel_id}-${w.level}`}>
+                    <span className="font-medium text-foreground">
+                      [{w.level === "confirmed" ? "已确认共同钱包" : "可能重复"}] {w.channel_name}
+                    </span>
+                    （{w.monitor_enabled ? "监控中" : "已暂停"}）：{w.reason}
+                  </li>
+                ))}
+              </ul>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {dupWarnings.some((w) => w.monitor_enabled) ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    className="h-7 text-xs"
+                    disabled={submitting}
+                    onClick={() =>
+                      void submitChannel({
+                        skipDupCheck: true,
+                        disableOtherIDs: dupWarnings.filter((w) => w.monitor_enabled).map((w) => w.channel_id),
+                      })
+                    }
+                  >
+                    保存并暂停旧渠道监控
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={submitting}
+                  onClick={() => void submitChannel({ skipDupCheck: true, forceMonitorDisabled: true })}
+                >
+                  保存本条但先暂停监控
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={submitting}
+                  onClick={() => void submitChannel({ skipDupCheck: true })}
+                >
+                  保留两条同时监控
+                </Button>
+              </div>
+            </div>
+          ) : null}
 
           {error ? (
             <p className="text-sm text-destructive" role="alert">

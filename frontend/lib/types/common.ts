@@ -3,7 +3,7 @@
  * Keep in sync with backend/storage/*.go and backend/api/*.go.
  */
 
-export type ChannelType = "newapi" | "sub2api" | "weixiang" | "kunzai"
+export type ChannelType = "newapi" | "sub2api" | "weixiang" | "ollama" | "kunzai"
 
 export interface OHLaoSourceState {
   connected: boolean
@@ -28,6 +28,8 @@ export type CaptchaProviderType =
   | "2captcha"
   | "anticaptcha"
   | "yescaptcha"
+
+export type CaptchaCurrency = "usd" | "cny" | "points"
 
 export type MonitorJob = "login" | "balance" | "rates"
 
@@ -64,7 +66,49 @@ export type NotificationEvent =
   | "daily_autopilot_digest"
   | "autopilot_blast_breaker"
 
+export interface ChannelWalletDupWarning {
+  channel_id: number
+  channel_name: string
+  monitor_enabled: boolean
+  level: "confirmed" | "possible"
+  reason: string
+}
+
+export interface AccountingSourcePreflightIssue {
+  kind: "missing_table" | "missing_column" | "missing_privilege"
+  optional?: boolean
+  table: string
+  columns?: string[]
+  features: string[]
+  message: string
+}
+
+export interface AccountingSourcePreflightReport {
+  connected: boolean
+  ok: boolean
+  checked_tables: number
+  role?: string
+  schema?: string
+  issues: AccountingSourcePreflightIssue[]
+  minimal_grant_sql?: string
+  error?: string
+}
+
+export interface ChannelBalanceDetail {
+  purchased_usd?: number | null
+  included_usd?: number | null
+  allowance_usd?: number | null
+  period_from?: string
+  period_until?: string
+  session_remaining_pct?: number | null
+  session_resets_at?: string
+  weekly_remaining_pct?: number | null
+  weekly_resets_at?: string
+}
+
 export interface Channel {
+  assigned_key_ids?: number[]
+  instance_id?: string
   id: number
   name: string
   type: ChannelType
@@ -92,14 +136,27 @@ export interface Channel {
   monitor_enabled: boolean
   last_balance?: number | null
   last_balance_at?: string | null
+  balance_detail?: ChannelBalanceDetail | null
   today_cost?: number | null
   total_cost?: number | null
   last_error?: string
+  login_fail_count?: number
+  login_failure_kind?: string
+  login_retry_at?: string | null
+  duplicate_wallet_warnings?: ChannelWalletDupWarning[]
   created_at: string
   updated_at: string
 }
 
+export interface PoolGatewayBinding {
+  instance_id: string
+  target_id: number
+  channel_id?: number
+  upstream_key_id?: number
+}
+
 export interface OwnedSite {
+  gateway_bindings?: PoolGatewayBinding[]
   id: number
   name: string
   url: string
@@ -183,6 +240,8 @@ export interface OwnedPoolAccountLedgerSummary {
   reasoning_tokens: number
   cached_tokens: number
   manual_cost: number
+  gateway_instance_id?: string
+  gateway_range_only?: boolean
   gateway_source?: string
   gateway_range_label?: string
   gateway_requests: number
@@ -287,6 +346,7 @@ export interface CaptchaConfig {
   extra?: string
   enabled: boolean
   proxy_enabled: boolean
+  currency?: CaptchaCurrency
   last_balance?: number | null
   balance_unit?: string
   balance_at?: string | null

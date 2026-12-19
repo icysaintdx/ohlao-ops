@@ -9,6 +9,7 @@ import (
 func registerOHLao(g *gin.RouterGroup, d *Deps) {
 	registerUpstreamModels(g, d)
 	g.GET("/ohlao/runtime", ohlaoRuntime)
+	g.GET("/ohlao/accounting-source/preflight", func(c *gin.Context) { ohlaoAccountingSourcePreflight(c, d) })
 	g.GET("/ohlao/runtime-hot-state", ohlaoRuntimeHotState)
 	g.GET("/ohlao/system/cpu-guard", func(c *gin.Context) {
 		if d == nil || d.CPUGuard == nil {
@@ -87,6 +88,9 @@ func registerOHLao(g *gin.RouterGroup, d *Deps) {
 	g.GET("/ohlao/autopilot/overview", func(c *gin.Context) { ohlaoGetAutopilotOverview(c, d) })
 	g.PUT("/ohlao/autopilot/policy", func(c *gin.Context) { ohlaoSaveAutopilotPolicy(c, d) })
 	g.PUT("/ohlao/autopilot/contracts/:group_id", func(c *gin.Context) { ohlaoSaveGroupSupplyContract(c, d) })
+	g.POST("/ohlao/autopilot/supply/preview", func(c *gin.Context) { supplyPreview(c, d) })
+	g.POST("/ohlao/autopilot/supply/enroll", func(c *gin.Context) { supplyEnroll(c, d) })
+	g.POST("/ohlao/autopilot/supply/withdraw", func(c *gin.Context) { supplyWithdraw(c, d) })
 	g.POST("/ohlao/autopilot/run", func(c *gin.Context) { ohlaoRunAutopilot(c, d) })
 	g.POST("/ohlao/autopilot/actions/:id/apply", func(c *gin.Context) { ohlaoApplyAutopilotAction(c, d) })
 	g.POST("/ohlao/autopilot/actions/:id/rollback", func(c *gin.Context) { ohlaoRollbackAutopilotAction(c, d) })

@@ -169,10 +169,23 @@ export function SecurityDetailTabs({
                       </div>
                       <p className="text-xs text-muted-foreground">{item.summary}</p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                       <span className="text-[0.75rem] text-muted-foreground tabular-nums">
-                        命中 {item.occurrence_count} 次 · {relativeTime(item.last_seen_at)}
+                        更新 {item.occurrence_count} 次 · {relativeTime(item.last_seen_at)}
                       </span>
+                      {item.nginx_deny_snippet ? (
+                        <CopyButton
+                          variant="outline"
+                          size="sm"
+                          text={item.nginx_deny_snippet}
+                          toastLabel={`已复制封禁规则：${item.nginx_deny_snippet}`}
+                          label="复制封禁"
+                          copiedLabel="已复制"
+                          title={`复制封禁规则：${item.nginx_deny_snippet}`}
+                          copiedTitle="已复制封禁规则"
+                          className="h-7 gap-1 px-2 font-mono text-xs"
+                        />
+                      ) : null}
                       <Button
                         variant="outline"
                         size="sm"
@@ -185,6 +198,46 @@ export function SecurityDetailTabs({
                       </Button>
                     </div>
                   </div>
+
+                  {(item.target_accounts?.length || item.sample_path || item.sample_user_agent || item.source_ips?.length) ? (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[0.75rem]">
+                      {(item.target_accounts ?? []).map((acc) => {
+                        const isMuted = acc.includes("不存在") || acc.includes("已禁用") || acc.includes("已删除")
+                        const isKnownClientAlert = item.fingerprint.startsWith("sub2_known_client_key_burst:")
+                        return (
+                          <Badge
+                            key={acc}
+                            variant="outline"
+                            className={cn(
+                              "font-mono text-[0.75rem]",
+                              isMuted
+                                ? "border-border bg-muted/40 text-muted-foreground"
+                                : isKnownClientAlert
+                                  ? "border-success/35 bg-success/10 text-success"
+                                  : "border-danger/35 bg-danger/10 text-danger",
+                            )}
+                          >
+                            {isKnownClientAlert && !isMuted ? "关联用户" : "目标"}: {acc}
+                          </Badge>
+                        )
+                      })}
+                      {item.sample_path ? (
+                        <Badge variant="outline" className="border-border bg-background/70 font-mono text-[0.75rem] text-muted-foreground">
+                          接口: {item.sample_path}
+                        </Badge>
+                      ) : null}
+                      {item.sample_user_agent ? (
+                        <Badge variant="outline" className="border-border bg-background/70 font-mono text-[0.75rem] text-muted-foreground">
+                          客户端: {item.sample_user_agent}
+                        </Badge>
+                      ) : null}
+                      {(item.source_ips ?? []).slice(0, 4).map((sip) => (
+                        <Badge key={sip} variant="outline" className="border-border/70 bg-muted/25 font-mono text-[0.75rem] text-muted-foreground">
+                          IP: {sip}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
 
                   <div className="grid grid-cols-1 gap-3 rounded-lg border border-border/60 bg-background/55 p-3 text-xs md:grid-cols-2">
                     <p className="leading-5 text-muted-foreground">{item.plain_explain}</p>
@@ -274,8 +327,55 @@ export function SecurityDetailTabs({
                       ))}
                     </div>
                     <p className="text-xs text-muted-foreground">{ip.plain_hint}</p>
+                    {(ip.known_audit_users?.length || ip.target_accounts?.length || ip.sample_path || ip.sample_user_agent) ? (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[0.75rem]">
+                        {(ip.known_audit_users ?? []).map((ku) => (
+                          <Badge
+                            key={`known-${ku}`}
+                            variant="outline"
+                            className="border-success/35 bg-success/10 font-mono text-[0.75rem] text-success"
+                          >
+                            关联活跃用户: {ku}
+                          </Badge>
+                        ))}
+                        {(ip.target_accounts ?? []).map((acc) => (
+                          <Badge
+                            key={acc}
+                            variant="outline"
+                            className={cn(
+                              "font-mono text-[0.75rem]",
+                              acc.includes("不存在") || acc.includes("已禁用") || acc.includes("已删除")
+                                ? "border-border bg-muted/35 text-muted-foreground"
+                                : "border-danger/35 bg-danger/10 text-danger",
+                            )}
+                          >
+                            目标: {acc}
+                          </Badge>
+                        ))}
+                        {ip.sample_path ? (
+                          <Badge variant="outline" className="border-border bg-background/70 font-mono text-[0.75rem] text-muted-foreground">
+                            接口: {ip.sample_path}
+                          </Badge>
+                        ) : null}
+                        {ip.sample_user_agent ? (
+                          <Badge variant="outline" className="border-border bg-background/70 font-mono text-[0.75rem] text-muted-foreground">
+                            UA: {ip.sample_user_agent}
+                          </Badge>
+                        ) : null}
+                      </div>
+                    ) : null}
                     <p className="font-mono text-[0.75rem] text-muted-foreground tabular-nums">
-                      总命中 {ip.total_hits} · 网关拒绝 {ip.reject_hits} · 登录401 {ip.auth_401_hits} · 无效 Key {ip.invalid_key_hits} · 废弃分组 {ip.group_deleted_hits ?? 0} · 非法模型 {ip.model_not_allowed_hits ?? 0} · 接口调用 {ip.usage_requests} · 最近 {relativeTime(ip.last_seen_at)}
+                      总命中 {ip.total_hits} · 网关拒绝 {ip.reject_hits} · 登录401 {ip.auth_401_hits}
+                      {(ip.login_success_hits ?? 0) > 0 ? `（成功 ${ip.login_success_hits}）` : ""}
+                      {" · "}无效 Key {ip.invalid_key_hits}
+                      {(ip.disabled_key_hits ?? 0) > 0 ? `（停用 ${ip.disabled_key_hits}）` : ""}
+                      {(ip.missing_key_hits ?? 0) > 0 ? `（缺Key ${ip.missing_key_hits}）` : ""}
+                      {(ip.peak_hits_per_min ?? 0) > 0 ? ` · 峰值 ${ip.peak_hits_per_min}/分` : ""}
+                      {(ip.active_minutes ?? 0) > 0 ? ` · 活跃 ${ip.active_minutes}分` : ""}
+                      {typeof ip.historical_usage_30d === "number" && ip.historical_usage_30d > 0 ? ` · 30天正常调用 ${ip.historical_usage_30d}` : ""}
+                      {(ip.distinct_key_count ?? 0) > 0 ? ` · 涉及Key ${ip.distinct_key_count}` : ""}
+                      {(ip.route_families?.length ?? 0) > 0 ? ` · 路径 ${ip.route_families?.join("/")}` : ""}
+                      {" · "}废弃分组 {ip.group_deleted_hits ?? 0} · 非法模型 {ip.model_not_allowed_hits ?? 0} · 接口调用 {ip.usage_requests} · 最近 {relativeTime(ip.last_seen_at)}
                     </p>
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -394,7 +494,9 @@ export function SecurityDetailTabs({
               <div key={k.api_key_id} className="rounded-lg border border-border/70 bg-background/60 p-3 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-foreground">
-                    API Key #{k.api_key_id}（用户 #{k.user_id}）
+                    API Key #{k.api_key_id}
+                    {k.api_key_name ? ` (${k.api_key_name})` : ""}
+                    （{k.user_email ? `${k.user_email} · #${k.user_id}` : `用户 #${k.user_id}`}）
                   </span>
                   <Badge variant="outline" className="border-warning/40 bg-warning/10 text-warning tabular-nums">
                     {k.distinct_ips} 个并发 IP · {money(k.actual_cost_usd)}
@@ -428,7 +530,10 @@ export function SecurityDetailTabs({
                       <span className="font-medium text-foreground">{au.plain_label}</span>
                       <span className="font-mono text-[0.75rem] text-muted-foreground">{au.actor_masked || "system"}</span>
                     </div>
-                    <p className="truncate font-mono text-[0.75rem] text-muted-foreground">
+                    <p
+                      className="truncate font-mono text-[0.75rem] text-muted-foreground"
+                      title={`${au.action} · ${au.client_ip} · HTTP ${au.status_code}`}
+                    >
                       {au.action} · {au.client_ip} · HTTP {au.status_code}
                     </p>
                   </div>

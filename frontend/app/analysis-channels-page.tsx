@@ -27,7 +27,8 @@ import type { ChannelType, OHLaoDailyAccountingSnapshot } from "@/lib/api-types"
 import { shanghaiDate } from "@/lib/date"
 import { channelTypeLabel, money } from "@/lib/format"
 import { useOpsWorkspace } from "@/lib/ops-workspace-context"
-import { useManualQuery, useSystemCapabilities } from "@/lib/queries"
+import { useManualQuery, useOwnedSites, useSystemCapabilities } from "@/lib/queries"
+import { NewAPIAnalysisWorkspace, resolveActiveNewAPISite } from "@/features/ledger/newapi-analysis-workspace"
 import { useManualRefresh } from "@/lib/use-manual-refresh"
 import { cn } from "@/lib/utils"
 
@@ -44,6 +45,7 @@ const RANGE_OPTIONS: ReadonlyArray<{ value: HistoryAnalysisRangeKey; label: stri
 export default function AnalysisChannelsPage() {
   const { isMainInstance, selectedInstanceID } = useOpsWorkspace()
   const capabilities = useSystemCapabilities()
+  const ownedSites = useOwnedSites()
   const sub2Connected = capabilities.data ? capabilities.data.sub2api_connected : true
 
   const [range, setRange] = useState<HistoryAnalysisRangeKey>("last_month")
@@ -98,7 +100,7 @@ export default function AnalysisChannelsPage() {
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement("a")
       anchor.href = url
-      anchor.download = `OHLao渠道毛利排行-${snapshot?.range_label ?? range}-${shanghaiDate()}.xlsx`
+      anchor.download = `OPS渠道毛利排行-${snapshot?.range_label ?? range}-${shanghaiDate()}.xlsx`
       anchor.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (err) {
@@ -128,6 +130,11 @@ export default function AnalysisChannelsPage() {
       return b.channel_margin - a.channel_margin
     })
   }, [activeOnly, allRows, profitFilter, searchQuery, sortBy])
+
+  const activeNewAPISite = resolveActiveNewAPISite(isMainInstance, selectedInstanceID, ownedSites.data, capabilities.data)
+  if (activeNewAPISite) {
+    return <NewAPIAnalysisWorkspace site={activeNewAPISite} mode="channels" />
+  }
 
   if (!isMainInstance) {
     return (
@@ -217,12 +224,18 @@ export default function AnalysisChannelsPage() {
           hint={`总 ${allRows.length} 个 · 活跃 ${activeCount} 个`}
           progressPercent={allRows.length > 0 ? (activeCount / allRows.length) * 100 : null}
           progressClassName="bg-brand/75"
+          active={activeOnly}
+          title={activeOnly ? "点击展示含无活跃渠道在内的全部渠道" : "点击仅看当前周期有流量的活跃渠道"}
+          onClick={() => setActiveOnly((prev) => !prev)}
         />
         <KpiMetricCard
           label="合计客户收入"
           value={money(totalRevenue, { precise: true })}
           hint="当前筛选合计"
           valueClassName="text-brand"
+          active={sortBy === "revenue"}
+          title="点击按客户收入由高到低排序"
+          onClick={() => setSortBy("revenue")}
         />
         <KpiMetricCard
           label="合计渠道成本"
@@ -231,6 +244,9 @@ export default function AnalysisChannelsPage() {
           valueClassName="text-warning"
           progressPercent={totalRevenue > 0 ? (totalCost / totalRevenue) * 100 : null}
           progressClassName="bg-warning/80"
+          active={sortBy === "cost"}
+          title="点击按渠道成本由高到低排序"
+          onClick={() => setSortBy("cost")}
         />
         <KpiMetricCard
           label="合计渠道毛利"
@@ -239,6 +255,9 @@ export default function AnalysisChannelsPage() {
           valueClassName={totalMargin < 0 ? "text-danger" : "text-success"}
           progressPercent={totalRevenue > 0 ? Math.max(4, (Math.abs(totalMargin) / totalRevenue) * 100) : null}
           progressClassName={totalMargin < 0 ? "bg-danger/80" : "bg-success/80"}
+          active={sortBy === "margin"}
+          title="点击按渠道毛利排序"
+          onClick={() => setSortBy("margin")}
         />
       </div>
 

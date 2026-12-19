@@ -22,7 +22,7 @@ import { apiFetch } from "@/lib/api"
 import type { AppVersion } from "@/lib/api-types"
 import { useOpsWorkspace } from "@/lib/ops-workspace-context"
 import { useAppVersion, useOHLaoAutopilotOverview, useSystemCapabilities } from "@/lib/queries"
-import { workspaceNavigationGroups, workspaceSection } from "@/lib/ops-navigation"
+import { workspaceRouteAvailable, workspaceNavigationGroups, workspaceSection, workspaceSidebarSubPath } from "@/lib/ops-navigation"
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils"
 
 const SIDEBAR_GROUPS_STORAGE_KEY = "ohlao_ops_sidebar_groups_v1"
@@ -53,7 +53,8 @@ function readStoredSidebarGroups(): Record<string, boolean> {
 export function WorkspaceSidebar() {
   const location = useLocation()
   const { setOpenMobile, state, isMobile } = useSidebar()
-  const { isMainInstance } = useOpsWorkspace()
+  const { isMainInstance, showOverview } = useOpsWorkspace()
+  const available = (item: { path: string }) => workspaceRouteAvailable(item.path, isMainInstance, showOverview)
   const isIconCollapsed = state === "collapsed" && !isMobile
   const isMac = useMemo(
     () => typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || ""),
@@ -66,9 +67,10 @@ export function WorkspaceSidebar() {
   const pendingAutopilotCount = autopilot.data?.summary?.pending_action_count ?? 0
   const p0AutopilotCount = autopilot.data?.summary?.p0_pending_count ?? 0
   const [checkingVersion, setCheckingVersion] = useState(false)
-  const appTitle = version.data?.title?.trim() || "OHLao Ops"
+  const appTitle = version.data?.title?.trim() || "OPS"
   const appVersionText = version.data?.version?.trim().replace(/^v/i, "")
-  const appAuthor = version.data?.author?.trim()
+  const rawAuthor = version.data?.author?.trim()
+  const appAuthor = rawAuthor && rawAuthor.toLowerCase() !== "ops" && rawAuthor.toLowerCase() !== appTitle.toLowerCase() ? rawAuthor : ""
   const activeSection = workspaceSection(location.pathname, location.search)
 
   async function handleCheckVersion() {
@@ -137,15 +139,10 @@ export function WorkspaceSidebar() {
             <div key={group.label}>
               <p className="mb-1.5 px-3 text-[0.75rem] font-semibold tracking-wide text-muted-foreground/85 group-data-[collapsible=icon]:hidden">{group.label}</p>
               <SidebarMenu className="gap-1 group-data-[collapsible=icon]:items-center">
-                {group.items.map((item) => {
+                {group.items.filter(available).map((item) => {
                   const hasChildren = Boolean(item.children && item.children.length > 0)
                   const inSection = activeSection === item.path
-                  const normalizedPath =
-                    location.pathname === "/ledger/today"
-                      ? "/analysis"
-                      : location.pathname === "/rates/pricing"
-                        ? "/channels/pricing"
-                        : location.pathname
+                  const normalizedPath = workspaceSidebarSubPath(location.pathname)
                   const matchedChild = item.children?.some((sub) => sub.path === normalizedPath) ?? false
                   const isOpen = hasChildren && (inSection || Boolean(expandedGroups[item.path]))
                   return (
@@ -215,7 +212,7 @@ export function WorkspaceSidebar() {
                       ) : null}
                       {hasChildren && isOpen ? (
                         <SidebarMenuSub className="mx-3.5 mt-0.5 gap-0.5 border-l border-sidebar-border/75 py-0.5 pl-2.5 pr-0">
-                          {item.children!.map((sub) => {
+                          {item.children!.filter(available).map((sub) => {
                             const subActive = normalizedPath === sub.path
                             return (
                               <SidebarMenuSubItem key={sub.path}>

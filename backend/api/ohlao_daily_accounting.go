@@ -429,7 +429,7 @@ func ohlaoExportDailyAccountingClosures(c *gin.Context, d *Deps) {
 		return
 	}
 	start, end := r.Start.Format("20060102"), r.End.AddDate(0, 0, -1).Format("20060102")
-	filename := fmt.Sprintf("OHLao-%s-%s-%s.xlsx", r.Key, start, end)
+	filename := fmt.Sprintf("OPS-%s-%s-%s.xlsx", r.Key, start, end)
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content)
 }
@@ -527,7 +527,7 @@ func ohlaoCollectDailyAccountingUpstreamStats(c *gin.Context, d *Deps) {
 		return
 	}
 
-	channels, err := d.Channels.List()
+	channels, err := d.Channels.ForInstance("main").List()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -764,7 +764,7 @@ func collectOHLaoDailyAccountingRaw(ctx context.Context, d *Deps, date time.Time
 	if err != nil {
 		return ohlaoDailyAccountingRawSnapshotInput{}, err
 	}
-	channels, err := d.Channels.List()
+	channels, err := d.Channels.ForInstance("main").List()
 	if err != nil {
 		return ohlaoDailyAccountingRawSnapshotInput{}, err
 	}
@@ -865,7 +865,8 @@ func collectOHLaoDailyAccountingRaw(ctx context.Context, d *Deps, date time.Time
 
 	var externalCost float64
 	if err := d.DB.WithContext(ctx).Table("ohlao_business_external_costs").
-		Where("cost_date = ?", r.StartLabel).Select("coalesce(sum(amount), 0)").Scan(&externalCost).Error; err != nil {
+		Where("cost_date = ? AND cost_category <> ? AND entity_kind <> ?", r.StartLabel, "monthly_adjustment", "monthly_close_evidence").
+		Select("coalesce(sum(amount), 0)").Scan(&externalCost).Error; err != nil {
 		return ohlaoDailyAccountingRawSnapshotInput{}, err
 	}
 	channelCost := 0.0

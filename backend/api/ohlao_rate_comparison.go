@@ -15,6 +15,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
 
@@ -163,6 +164,9 @@ func loadOHLaoChannelCostsForBusiness(ctx context.Context, d *Deps, r ohlaoBilli
 			if len(channelIDs) > 0 && !channelIDs[channel.ID] {
 				continue
 			}
+			if channel.Type == storage.ChannelTypeOllama {
+				continue
+			}
 			current := out[channel.ID]
 			if channel.NonBeijingDayReset {
 				if resolved, ok := resolveOHLaoNonBeijingTodayCost(
@@ -193,6 +197,9 @@ func loadOHLaoChannelCostsForBusiness(ctx context.Context, d *Deps, r ohlaoBilli
 		fallbackIDs := map[uint]bool{}
 		for _, channel := range channels {
 			if len(channelIDs) > 0 && !channelIDs[channel.ID] {
+				continue
+			}
+			if channel.Type == storage.ChannelTypeOllama {
 				continue
 			}
 			if existing, ok := out[channel.ID]; ok && existing.Cost > 0 {
@@ -446,7 +453,7 @@ func syncOHLaoChannelCostHistory(ctx context.Context, d *Deps, r ohlaoBillingRan
 	if d == nil || d.Rates == nil || d.ChannelSvc == nil {
 		return nil, errors.New("cost history sync services are not configured")
 	}
-	items := []ohlaoChannelCostSyncItem{}
+	targets := make([]storage.Channel, 0, len(channels))
 	for i := range channels {
 		channel := channels[i]
 		if len(channelIDs) > 0 && !channelIDs[channel.ID] {
@@ -455,6 +462,15 @@ func syncOHLaoChannelCostHistory(ctx context.Context, d *Deps, r ohlaoBillingRan
 		if len(channelIDs) == 0 && !channel.MonitorEnabled {
 			continue
 		}
+		targets = append(targets, channel)
+	}
+	if len(targets) == 0 {
+		return []ohlaoChannelCostSyncItem{}, nil
+	}
+
+	resultsByID := make(map[uint]ohlaoChannelCostSyncItem, len(targets))
+	var resultsMu sync.Mutex
+	runChannelBatch(ctx, d, targets, func(channel storage.Channel) {
 		item := ohlaoChannelCostSyncItem{
 			ChannelID:   channel.ID,
 			ChannelName: channel.Name,
@@ -462,62 +478,50 @@ func syncOHLaoChannelCostHistory(ctx context.Context, d *Deps, r ohlaoBillingRan
 			StartDate:   r.StartLabel,
 			EndDate:     r.EndLabel,
 		}
-		channelCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		channelCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		defer cancel()
+
 		resolved, conn, err := channelservice.PrepareConnector(channelCtx, d.ChannelSvc, &channel)
 		if err != nil {
 			item.Error = err.Error()
-			cancel()
-			items = append(items, item)
-			continue
-		}
-		rangeGetter, ok := conn.(connector.CostRangeGetter)
-		if !ok {
+		} else if rangeGetter, ok := conn.(connector.CostRangeGetter); !ok {
 			item.Error = "connector does not support cost history"
-			cancel()
-			items = append(items, item)
-			continue
-		}
-		session, err := d.ChannelSvc.EnsureSession(channelCtx, &channel, resolved, conn)
-		if err != nil {
-			item.Error = err.Error()
-			cancel()
-			items = append(items, item)
-			continue
-		}
-		result, err := rangeGetter.GetCostForRange(channelCtx, resolved, session, r.Start, r.End)
-		if err != nil {
-			item.Error = err.Error()
-			cancel()
-			items = append(items, item)
-			continue
-		}
-		if result == nil {
+		} else if session, sErr := d.ChannelSvc.EnsureSession(channelCtx, &channel, resolved, conn); sErr != nil {
+			item.Error = sErr.Error()
+		} else if result, rErr := rangeGetter.GetCostForRange(channelCtx, resolved, session, r.Start, r.End); rErr != nil {
+			item.Error = rErr.Error()
+		} else if result == nil {
 			item.Error = "empty cost history response"
-			cancel()
+		} else {
+			daily := ohlaoNormalizeCostDailyPoints(result, r)
+			for _, point := range daily {
+				if !point.Observed {
+					continue
+				}
+				if uErr := d.Rates.UpsertChannelCostDaily(&storage.ChannelCostDaily{
+					ChannelID: channel.ID,
+					CostDate:  point.Date,
+					Cost:      point.Cost,
+					Source:    item.Source,
+					SyncedAt:  time.Now(),
+				}); uErr != nil {
+					item.Error = uErr.Error()
+					break
+				}
+				item.Cost += point.Cost
+				item.Days++
+			}
+		}
+		resultsMu.Lock()
+		resultsByID[channel.ID] = item
+		resultsMu.Unlock()
+	})
+
+	items := make([]ohlaoChannelCostSyncItem, 0, len(targets))
+	for _, ch := range targets {
+		if item, ok := resultsByID[ch.ID]; ok {
 			items = append(items, item)
-			continue
 		}
-		daily := ohlaoNormalizeCostDailyPoints(result, r)
-		for _, point := range daily {
-			if !point.Observed {
-				continue
-			}
-			source := item.Source
-			if err := d.Rates.UpsertChannelCostDaily(&storage.ChannelCostDaily{
-				ChannelID: channel.ID,
-				CostDate:  point.Date,
-				Cost:      point.Cost,
-				Source:    source,
-				SyncedAt:  time.Now(),
-			}); err != nil {
-				item.Error = err.Error()
-				break
-			}
-			item.Cost += point.Cost
-			item.Days++
-		}
-		cancel()
-		items = append(items, item)
 	}
 	return items, nil
 }
@@ -805,13 +809,16 @@ func buildOHLaoRateMonitorItems(
 		if !channel.MonitorEnabled {
 			continue
 		}
+		if channel.Type == storage.ChannelTypeWeixiang || channel.Type == storage.ChannelTypeOllama {
+			continue
+		}
 		if len(channelIDs) > 0 && !channelIDs[channel.ID] {
 			continue
 		}
 		selected = append(selected, channel)
 	}
 	runChannelBatch(ctx, d, selected, func(channel storage.Channel) {
-		channelCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		channelCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 		defer cancel()
 		keys, err := listAllChannelAPIKeys(channelCtx, d, channel.ID)
 		factor := 1.0
@@ -829,25 +836,25 @@ func buildOHLaoRateMonitorItems(
 		if len(channelIDs) > 0 && !channelIDs[channel.ID] {
 			continue
 		}
+		if channel.Type == storage.ChannelTypeWeixiang || channel.Type == storage.ChannelTypeOllama {
+			continue
+		}
 
 		keyResult, collected := keyResults[channel.ID]
 		if channel.MonitorEnabled && !collected {
 			keyResult.err = ctx.Err()
 		}
 		upstreamKeys, upstreamErr := keyResult.keys, keyResult.err
-		if upstreamErr != nil {
+		if upstreamErr != nil && !connector.IsUnsupportedError(upstreamErr) {
 			itemErrors = append(itemErrors, ohlaoRateMonitorError{
 				ChannelID:   channel.ID,
 				ChannelName: channel.Name,
 				Message:     upstreamErr.Error(),
 			})
 		}
-		keyBySecret := make(map[string]connector.APIKey, len(upstreamKeys))
+		keyBySecret := make(map[string]connector.APIKey, len(upstreamKeys)*2)
 		for _, key := range upstreamKeys {
-			secret := strings.TrimSpace(key.Key)
-			if secret != "" {
-				keyBySecret[secret] = key
-			}
+			indexAPIKeySecret(keyBySecret, key)
 		}
 
 		channelAccounts := make([]ohlaoAccountKeyBaseline, 0)
@@ -963,7 +970,7 @@ func matchUpstreamAPIKey(
 	if secret == "" {
 		return connector.APIKey{}, false, ""
 	}
-	if key, ok := keyBySecret[secret]; ok {
+	if key, ok := lookupAPIKeyBySecret(keyBySecret, secret); ok {
 		return key, true, "精确 key 匹配"
 	}
 	if len(upstreamKeys) == 0 {
@@ -995,7 +1002,49 @@ func matchUpstreamAPIKey(
 	return connector.APIKey{}, false, ""
 }
 
+func indexAPIKeySecret(index map[string]connector.APIKey, key connector.APIKey) {
+	if index == nil {
+		return
+	}
+	s := strings.TrimSpace(key.Key)
+	if !isPlaintextAPIKey(s) {
+		return
+	}
+	index[s] = key
+	if strings.HasPrefix(s, "sk-") && len(s) > 3 {
+		index[strings.TrimPrefix(s, "sk-")] = key
+	} else {
+		index["sk-"+s] = key
+	}
+}
+
+func lookupAPIKeyBySecret(index map[string]connector.APIKey, secret string) (connector.APIKey, bool) {
+	s := strings.TrimSpace(secret)
+	if s == "" || len(index) == 0 {
+		return connector.APIKey{}, false
+	}
+	if key, ok := index[s]; ok {
+		return key, true
+	}
+	if strings.HasPrefix(s, "sk-") && len(s) > 3 {
+		if key, ok := index[strings.TrimPrefix(s, "sk-")]; ok {
+			return key, true
+		}
+	} else {
+		if key, ok := index["sk-"+s]; ok {
+			return key, true
+		}
+	}
+	return connector.APIKey{}, false
+}
+
 func secretMatchesUpstreamMask(secret string, key connector.APIKey) bool {
+	secretVariants := []string{secret}
+	if strings.HasPrefix(secret, "sk-") && len(secret) > 3 {
+		secretVariants = append(secretVariants, strings.TrimPrefix(secret, "sk-"))
+	} else if secret != "" {
+		secretVariants = append(secretVariants, "sk-"+secret)
+	}
 	candidates := []string{
 		strings.TrimSpace(key.KeyMasked),
 		strings.TrimSpace(key.Key),
@@ -1009,20 +1058,25 @@ func secretMatchesUpstreamMask(secret string, key connector.APIKey) bool {
 			continue
 		}
 		if pre, suf, masked := splitMaskedAPIKeyPattern(raw); masked {
-			if suf != "" {
-				if len(pre) >= 4 && len(suf) >= 3 && len(secret) >= len(pre)+len(suf) &&
-					strings.HasPrefix(secret, pre) && strings.HasSuffix(secret, suf) {
+			for _, candidateSecret := range secretVariants {
+				if suf != "" {
+					if len(pre) >= 4 && len(suf) >= 3 && len(candidateSecret) >= len(pre)+len(suf) &&
+						strings.HasPrefix(candidateSecret, pre) && strings.HasSuffix(candidateSecret, suf) {
+						return true
+					}
+				} else if len(pre) >= 6 && strings.HasPrefix(candidateSecret, pre) {
 					return true
 				}
-			} else if len(pre) >= 6 && strings.HasPrefix(secret, pre) {
-				return true
 			}
-			return false
+			continue
 		}
-		if len(raw) >= 6 && strings.HasPrefix(secret, raw) {
-			return true
+		if len(raw) >= 6 {
+			for _, candidateSecret := range secretVariants {
+				if strings.HasPrefix(candidateSecret, raw) {
+					return true
+				}
+			}
 		}
-		return false
 	}
 	return false
 }
@@ -1077,7 +1131,99 @@ func baseRateMonitorItem(channel storage.Channel, account ohlaoAccountKeyBaselin
 	}
 }
 
+type cachedChannelAPIKeysEntry struct {
+	keys      []connector.APIKey
+	expiresAt time.Time
+}
+
+type channelAPIKeysCacheKey struct {
+	scope     string
+	svc       any
+	channelID uint
+}
+
+var (
+	channelAPIKeysCacheMu sync.RWMutex
+	channelAPIKeysCache   = map[channelAPIKeysCacheKey]cachedChannelAPIKeysEntry{}
+	channelAPIKeysSF      singleflight.Group
+)
+
+const channelAPIKeysCacheTTL = 4 * time.Minute
+
+func init() {
+	registerChannelCacheInvalidator(func(_ context.Context, _ *Deps, channelID uint) {
+		invalidateChannelAPIKeysCache(channelID)
+		ohlaoRevealedAPIKeyCache.mu.Lock()
+		defer ohlaoRevealedAPIKeyCache.mu.Unlock()
+		for id := range ohlaoRevealedAPIKeyCache.entries {
+			if channelID == 0 || id.channelID == channelID {
+				delete(ohlaoRevealedAPIKeyCache.entries, id)
+			}
+		}
+	})
+}
+
+func invalidateChannelAPIKeysCache(channelID uint) {
+	channelAPIKeysCacheMu.Lock()
+	defer channelAPIKeysCacheMu.Unlock()
+	if channelID == 0 {
+		clear(channelAPIKeysCache)
+		return
+	}
+	for k := range channelAPIKeysCache {
+		if k.channelID == channelID {
+			delete(channelAPIKeysCache, k)
+		}
+	}
+}
+
 func listAllChannelAPIKeys(ctx context.Context, d *Deps, channelID uint) ([]connector.APIKey, error) {
+	if d == nil || d.ChannelSvc == nil {
+		return nil, errors.New("channel service unavailable")
+	}
+	// Only cache concrete *channelservice.Service instances (production runtime), keeping test stubs deterministic.
+	realSvc, cacheable := d.ChannelSvc.(*channelservice.Service)
+	if !cacheable {
+		return fetchAllChannelAPIKeysUncached(ctx, d, channelID)
+	}
+
+	ch, err := realSvc.Channels.FindByID(channelID)
+	if err != nil {
+		return nil, err
+	}
+	cacheKey := channelAPIKeysCacheKey{svc: realSvc, channelID: channelID, scope: fmt.Sprint(ch.AssignedKeyIDs)}
+	channelAPIKeysCacheMu.RLock()
+	if entry, ok := channelAPIKeysCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+		copied := append([]connector.APIKey{}, entry.keys...)
+		channelAPIKeysCacheMu.RUnlock()
+		return copied, nil
+	}
+	channelAPIKeysCacheMu.RUnlock()
+
+	sfKey := fmt.Sprintf("%p:%d:%s", realSvc, channelID, cacheKey.scope)
+	val, err, _ := channelAPIKeysSF.Do(sfKey, func() (any, error) {
+		keys, fErr := fetchAllChannelAPIKeysUncached(ctx, d, channelID)
+		if fErr != nil {
+			return nil, fErr
+		}
+		channelAPIKeysCacheMu.Lock()
+		channelAPIKeysCache[cacheKey] = cachedChannelAPIKeysEntry{
+			keys:      append([]connector.APIKey{}, keys...),
+			expiresAt: time.Now().Add(channelAPIKeysCacheTTL),
+		}
+		channelAPIKeysCacheMu.Unlock()
+		return keys, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if keys, ok := val.([]connector.APIKey); ok {
+		return append([]connector.APIKey{}, keys...), nil
+	}
+	return []connector.APIKey{}, nil
+}
+
+func fetchAllChannelAPIKeysUncached(ctx context.Context, d *Deps, channelID uint) ([]connector.APIKey, error) {
 	const pageSize = 100
 	keys := []connector.APIKey{}
 	seenIDs := map[int64]bool{}
@@ -1206,7 +1352,7 @@ func isRevealUnsupportedError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return strings.Contains(err.Error(), "未返回完整密钥")
+	return connector.IsUnsupportedError(err) || strings.Contains(err.Error(), "未返回完整密钥")
 }
 
 func getOHLaoRevealedAPIKeyEntry(channelID uint, keyID int64, now time.Time) (ohlaoRevealedAPIKeyEntry, bool) {
@@ -1416,14 +1562,22 @@ func rateMonitorRiskRank(item ohlaoRateMonitorItem) int {
 	return 2
 }
 
+func effectiveRateMonitorMargin(item ohlaoRateMonitorItem) *float64 {
+	if item.EffectiveMargin != nil {
+		return item.EffectiveMargin
+	}
+	return item.Margin
+}
+
 func isActiveRateMonitorInversion(item ohlaoRateMonitorItem) bool {
+	margin := effectiveRateMonitorMargin(item)
 	return item.ChannelMonitorEnabled &&
 		(item.AccountStatus == "" || item.AccountStatus == "active") &&
 		!item.RateGuardExempt &&
 		!item.GuardPaused &&
 		item.Matched &&
-		item.Margin != nil &&
-		*item.Margin < -0.01
+		margin != nil &&
+		*margin < -0.01
 }
 
 func dispatchOHLaoRateMarginAlerts(d *Deps, items []ohlaoRateMonitorItem) {

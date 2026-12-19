@@ -158,12 +158,10 @@ export function buildLoginBuckets(channels: Channel[]): LoginBucket[] {
 }
 
 export function buildManagedSites(sites: OwnedSite[], channels: Channel[]): ManagedSiteView[] {
-  const ownedSiteChannels = new Set<number>()
   const platformSites = sites.filter(isPlatformSite)
   const healthSites = sites.filter((site) => !isPlatformSite(site))
   const ownedViews = platformSites.map((site) => {
     const matched = channels.filter((channel) => channelBelongsToSite(channel, site))
-    for (const channel of matched) ownedSiteChannels.add(channel.id)
     return {
       id: `site:${site.id}`,
       name: site.name,
@@ -181,7 +179,7 @@ export function buildManagedSites(sites: OwnedSite[], channels: Channel[]): Mana
       name: "Sub2API 主站",
       kind: "main",
       type: "sub2api",
-      channels: channels.filter((channel) => !ownedSiteChannels.has(channel.id)),
+      channels: channels.filter((channel) => !channel.instance_id || channel.instance_id === "main"),
       healthSites,
     },
     ...ownedViews,
@@ -210,6 +208,9 @@ export function isBillingForSelectedRange(
 }
 
 export function inferSiteType(site: OwnedSite, channels: Channel[]): ManagedSiteView["type"] {
+  const kind = String(site.site_kind || "").toLowerCase()
+  if (kind === "newapi" || kind === "oneapi" || kind === "veloera") return "newapi"
+  if (kind === "sub2api") return "sub2api"
   if (channels.length > 0) {
     const types = new Set(channels.map((channel) => channel.type))
     if (types.size === 1) return channels[0].type
@@ -240,7 +241,7 @@ export function isPlatformSite(site: OwnedSite) {
 }
 
 export function isOwnedAccountPoolSite(site: OwnedSite) {
-  return ["cpa", "codex2api"].includes(String(site.site_kind || "").toLowerCase())
+  return site.enabled && isAccountPoolSite(site)
 }
 
 export function ownedPoolKindLabel(site: OwnedSite) {
@@ -251,14 +252,7 @@ export function ownedPoolKindLabel(site: OwnedSite) {
 }
 
 export function channelBelongsToSite(channel: Channel, site: OwnedSite) {
-  const channelURL = safeURL(channel.site_url)
-  const siteURL = safeURL(site.url)
-  if (!channelURL || !siteURL) return false
-  if (channelURL.host !== siteURL.host) return false
-  const channelPath = normalizedSitePath(channelURL.pathname)
-  const sitePath = normalizedSitePath(siteURL.pathname)
-  if (!sitePath) return false
-  return channelPath === sitePath || channelPath.startsWith(`${sitePath}/`) || sitePath.startsWith(`${channelPath}/`)
+  return channel.instance_id === `site:${site.id}`
 }
 
 export function safeURL(raw: string) {
@@ -283,9 +277,10 @@ export function isBusinessCostUnverified(item: OHLaoBusinessAnalysisItem) {
   return item.profit_comparable === false || Boolean(item.cost_disputed) || Boolean(item.cost_coverage_incomplete)
 }
 
-export function todayMargin(billing: OHLaoRateMonitorBilling | undefined, channels: OHLaoBusinessAnalysisItem[]) {
+export function todayMargin(billing: OHLaoRateMonitorBilling | undefined, channels: OHLaoBusinessAnalysisItem[] | null | undefined) {
   // Older snapshots only carry the per-channel verification flags.
-  const count = billing?.unverified_cost_channels ?? channels.filter(isBusinessCostUnverified).length
+  const safeChannels = Array.isArray(channels) ? channels : []
+  const count = billing?.unverified_cost_channels ?? safeChannels.filter(isBusinessCostUnverified).length
   const costNotice = count > 0 ? `${count} 个渠道成本未齐` : billing?.profit_verified === false ? "成本未核定" : null
   return { costNotice, profitRate: costNotice ? null : billing?.today_profit_rate ?? null }
 }

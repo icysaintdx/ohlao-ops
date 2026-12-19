@@ -36,6 +36,29 @@ describe('ChannelKeysPage', () => {
     resetQuerySnapshotCache()
   })
 
+  it('NewAPI 视角即使双实例已连接也只创建上游密钥', async () => {
+    mockIsMainInstance = false
+    const payloads: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      if (path.endsWith('/system/capabilities')) return Response.json({ data: { sub2api_connected: true, sub2api_configured: true } })
+      if (path.endsWith('/channels')) return Response.json({ data: [{ id: 1, name: 'XT', type: 'newapi', site_url: 'https://xt.example.com', username: 'admin', monitor_enabled: true }] })
+      if (path.endsWith('/keys-workspace/provision')) {
+        payloads.push(JSON.parse(String(init?.body)))
+        return Response.json({ data: { upstream_key: { id: 99, name: 'test' } } })
+      }
+      if (path.endsWith('/keys-workspace')) return Response.json(buildWorkspacePayload())
+      return Response.json({ data: [] })
+    }))
+    render(<MemoryRouter initialEntries={['/channels/keys?channel_id=1']}><ChannelKeysPage /></MemoryRouter>)
+    expect(await screen.findByText('sk-plus****1234')).toBeInTheDocument()
+    expect(screen.queryByText('#701')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /新增密钥/ }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '仅新建上游密钥' }))
+    await waitFor(() => expect(payloads).toEqual([expect.objectContaining({ sync_to_sub2api: false })]))
+  })
+
   function buildWorkspacePayload(syncRates = false) {
     return {
       data: {
@@ -188,7 +211,7 @@ describe('ChannelKeysPage', () => {
         return new Response(
           JSON.stringify({
             data: {
-              upstream_key: { id: 99, name: 'ohlao-vip', key: 'sk-new****9999', key_masked_view: 'sk-new****9999' },
+              upstream_key: { id: 99, name: 'ops-vip', key: 'sk-new****9999', key_masked_view: 'sk-new****9999' },
               sub2api_account: { id: 888, name: 'XT Sub2API · vip', platform: 'openai', status: 'active' },
               partial: false,
             },
@@ -349,14 +372,12 @@ describe('ChannelKeysPage', () => {
     })
   }, 15000)
 
-  it('blocks keys-workspace requests when detached instance or Sub2API disconnected', async () => {
-    const calls: string[] = []
+  it('runs in standalone upstream key mode when detached instance or Sub2API disconnected', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
-      calls.push(url)
       if (url.endsWith('/system/capabilities')) {
         return new Response(
-          JSON.stringify({ data: { sub2api_connected: false, } }),
+          JSON.stringify({ data: { sub2api_connected: false } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
       }
@@ -374,8 +395,7 @@ describe('ChannelKeysPage', () => {
         </Routes>
       </MemoryRouter>,
     )
-    expect(screen.getByText('单渠道密钥工作台仅作用于 Sub2API 主站')).toBeInTheDocument()
-    expect(calls.some((u) => u.includes('/keys-workspace'))).toBe(false)
+    expect(screen.getByText(/选择销售组并核对货源/)).toBeInTheDocument()
     unmount()
 
     mockIsMainInstance = true
@@ -386,8 +406,7 @@ describe('ChannelKeysPage', () => {
         </Routes>
       </MemoryRouter>,
     )
-    expect(await screen.findByText('单渠道密钥与 Sub2API 联动需接入主站数据源')).toBeInTheDocument()
-    expect(calls.some((u) => u.includes('/keys-workspace'))).toBe(false)
+    expect(await screen.findByText(/选择销售组并核对货源/)).toBeInTheDocument()
   })
 
   it('redirects legacy ?view=inbox and ?view=hub links to /autopilot and /channels/key-hub', () => {

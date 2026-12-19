@@ -8,6 +8,9 @@ import (
 
 type MonitorLogs struct{ db *gorm.DB }
 
+func (r *MonitorLogs) ForInstance(id string) *MonitorLogs {
+	return NewMonitorLogs(InstanceRows(r.db, id))
+}
 func NewMonitorLogs(db *gorm.DB) *MonitorLogs { return &MonitorLogs{db: db} }
 
 func (r *MonitorLogs) Append(l *MonitorLog) error {
@@ -39,8 +42,7 @@ func (r *MonitorLogs) List(channelID uint, limit int) ([]MonitorLog, error) {
 	return list, nil
 }
 
-// DeleteBefore 删除 started_at < cutoff 的日志，返回删除行数。
+// DeleteBefore 分批删除 started_at < cutoff 的日志，返回删除行数。
 func (r *MonitorLogs) DeleteBefore(cutoff time.Time) (int64, error) {
-	res := r.db.Where("started_at < ?", cutoff).Delete(&MonitorLog{})
-	return res.RowsAffected, res.Error
+	return BatchDeleteByID(r.db, &MonitorLog{}, "started_at < ?", cutoff)
 }

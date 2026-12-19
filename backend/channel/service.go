@@ -153,12 +153,19 @@ type WeixiangTokenCredential struct {
 	APIKey string `json:"api_key,omitempty"`
 }
 
+// OllamaTokenCredential Ollama Cloud 官方 API Key（Authorization: Bearer）。
+type OllamaTokenCredential struct {
+	APIKey string `json:"api_key,omitempty"`
+}
+
 // CreateInput 新建渠道使用的明文输入。
 //
 // CredentialMode 决定字段语义：
 //   - password: Password 必填；Username 为登录账号
 //   - token:    TokenCredential 必填（已序列化为 JSON 字符串）；Username 仅作展示备注
 type CreateInput struct {
+	AssignedKeyIDs         []int64
+	InstanceID             string
 	Name                   string
 	Type                   storage.ChannelType
 	SiteURL                string
@@ -194,7 +201,7 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 	if name == "" {
 		return nil, fmt.Errorf("%w: 渠道名称不能为空", ErrInvalidInput)
 	}
-	if existing, err := s.Channels.FindByName(name); err != nil {
+	if existing, err := s.Channels.ForInstance(in.InstanceID).FindByName(name); err != nil {
 		return nil, err
 	} else if existing != nil {
 		return nil, duplicateChannelNameError(name, existing)
@@ -237,6 +244,8 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 		return nil, fmt.Errorf("encrypt credential: %w", err)
 	}
 	c := &storage.Channel{
+		InstanceID:             in.InstanceID,
+		AssignedKeyIDs:         in.AssignedKeyIDs,
 		Name:                   name,
 		Type:                   in.Type,
 		SiteURL:                in.SiteURL,
@@ -265,7 +274,7 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 		// token 模式不依赖打码 provider
 		c.CaptchaConfigID = nil
 	}
-	if err := s.Channels.Create(c); err != nil {
+	if err := s.saveAssignment(c); err != nil {
 		if isDuplicateChannelNameError(err) {
 			return nil, fmt.Errorf("%w: 渠道名称 %q 已存在，请直接编辑现有渠道或换一个名称", ErrDuplicateName, name)
 		}
@@ -276,6 +285,7 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 
 // UpdateInput 编辑渠道的可选字段。Password / TokenCredential 为空表示不修改凭据。
 type UpdateInput struct {
+	AssignedKeyIDs         *[]int64
 	Name                   *string
 	Type                   *storage.ChannelType
 	SiteURL                *string
@@ -312,7 +322,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		finalType = *in.Type
 	}
 	switch finalType {
-	case storage.ChannelTypeNewAPI, storage.ChannelTypeSub2API, storage.ChannelTypeWeixiang, storage.ChannelTypeKunzai:
+	case storage.ChannelTypeNewAPI, storage.ChannelTypeSub2API, storage.ChannelTypeWeixiang, storage.ChannelTypeOllama, storage.ChannelTypeKunzai:
 	default:
 		return nil, fmt.Errorf("unknown channel type: %s", finalType)
 	}
@@ -322,7 +332,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		if name == "" {
 			return nil, fmt.Errorf("%w: 渠道名称不能为空", ErrInvalidInput)
 		}
-		if existing, err := s.Channels.FindByName(name); err != nil {
+		if existing, err := s.Channels.ForInstance(c.InstanceID).FindByName(name); err != nil {
 			return nil, err
 		} else if existing != nil && existing.ID != id {
 			return nil, duplicateChannelNameError(name, existing)
@@ -403,6 +413,10 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		// 凭据或模式变了，强制下次重新构造 session
 		_ = s.AuthSessions.Delete(c.ID)
 		s.invalidateSessionAttempt(c.ID)
+		c.LoginFailCount = 0
+		c.LoginFailureKind = ""
+		c.LoginRetryAt = nil
+		c.LoginBackoffFp = ""
 	} else if modeChanged || typeChanged {
 		// 理论上面已挡住，这里兜底
 		return nil, errors.New("平台或凭据模式变更必须同时提供新凭据")
@@ -412,6 +426,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		// 采集聚合字段属于旧连接器，切换后必须等待新连接器重新采集。
 		c.LastBalance = nil
 		c.LastBalanceAt = nil
+		c.LastBalanceDetail = ""
 		c.TodayCost = nil
 		c.TotalCost = nil
 		c.LastError = ""
@@ -484,7 +499,10 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if in.MonitorEnabled != nil {
 		c.MonitorEnabled = *in.MonitorEnabled
 	}
-	if err := s.Channels.Update(c); err != nil {
+	if in.AssignedKeyIDs != nil {
+		c.AssignedKeyIDs = *in.AssignedKeyIDs
+	}
+	if err := s.saveAssignment(c); err != nil {
 		if isDuplicateChannelNameError(err) {
 			return nil, fmt.Errorf("%w: 渠道名称 %q 已存在，请换一个名称", ErrDuplicateName, c.Name)
 		}
@@ -493,6 +511,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if siteURLChanged {
 		_ = s.AuthSessions.Delete(c.ID)
 		s.invalidateSessionAttempt(c.ID)
+		_ = s.Channels.ClearLoginBackoff(c.ID)
 	}
 	return c, nil
 }
@@ -643,7 +662,7 @@ func (s *Service) resolveTestCredential(in CreateInput, mode storage.CredentialM
 	if s == nil || s.Channels == nil || s.Cipher == nil {
 		return "", errors.New("cannot reuse saved credential: channel service is not configured")
 	}
-	saved, findErr := s.Channels.FindByID(in.ReuseCredentialChannelID)
+	saved, findErr := s.Channels.ForInstance(in.InstanceID).FindByID(in.ReuseCredentialChannelID)
 	if findErr != nil {
 		return "", fmt.Errorf("load saved channel credential: %w", findErr)
 	}
@@ -680,6 +699,9 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		return errors.New("昆仔 AI 仅支持 API Key")
 	}
 	if mode != storage.CredentialModeToken {
+		if channelType == storage.ChannelTypeWeixiang || channelType == storage.ChannelTypeOllama {
+			return errors.New("该渠道类型仅支持 API Key 免登录模式")
+		}
 		return nil
 	}
 	switch channelType {
@@ -728,6 +750,14 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		}
 		if strings.TrimSpace(cred.APIKey) == "" {
 			return errors.New("免登录模式需要 API Key")
+		}
+	case storage.ChannelTypeOllama:
+		var cred OllamaTokenCredential
+		if err := json.Unmarshal([]byte(raw), &cred); err != nil {
+			return fmt.Errorf("解析 Ollama Cloud 凭据 JSON 失败：%w", err)
+		}
+		if strings.TrimSpace(cred.APIKey) == "" {
+			return errors.New("Ollama Cloud 免登录模式需要官方 API Key")
 		}
 	default:
 		return fmt.Errorf("unknown channel type: %s", channelType)
@@ -779,6 +809,14 @@ func (s *Service) DetectTokenKind(c *storage.Channel) string {
 		if strings.TrimSpace(cred.APIKey) != "" {
 			return "api_key"
 		}
+	case storage.ChannelTypeOllama:
+		var cred OllamaTokenCredential
+		if json.Unmarshal([]byte(raw), &cred) != nil {
+			return ""
+		}
+		if strings.TrimSpace(cred.APIKey) != "" {
+			return "api_key"
+		}
 	}
 	return ""
 }
@@ -802,6 +840,10 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 		return nil, err
 	}
 	s.invalidateSessionAttempt(c.ID)
+	c.LoginFailCount = 0
+	c.LoginFailureKind = ""
+	c.LoginRetryAt = nil
+	c.LoginBackoffFp = ""
 	if c.CredentialMode == storage.CredentialModeToken {
 		c.PasswordCipher = ""
 		c.LastError = ""
@@ -811,6 +853,7 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 		return c, nil
 	}
 	c.LastError = ""
+	_ = s.Channels.ClearLoginBackoff(c.ID)
 	if err := s.Channels.SetLastError(c.ID, ""); err != nil {
 		return nil, err
 	}
@@ -900,6 +943,15 @@ func (s *Service) buildSessionFromToken(c *storage.Channel) (*connector.AuthSess
 		var cred WeixiangTokenCredential
 		if err := json.Unmarshal([]byte(raw), &cred); err != nil {
 			return nil, fmt.Errorf("parse api key credential: %w", err)
+		}
+		return &connector.AuthSession{
+			APIKey:    strings.TrimSpace(cred.APIKey),
+			ExpiresAt: time.Now().Add(tokenSessionTTL),
+		}, nil
+	case storage.ChannelTypeOllama:
+		var cred OllamaTokenCredential
+		if err := json.Unmarshal([]byte(raw), &cred); err != nil {
+			return nil, fmt.Errorf("parse ollama token credential: %w", err)
 		}
 		return &connector.AuthSession{
 			APIKey:    strings.TrimSpace(cred.APIKey),
@@ -1076,8 +1128,14 @@ func (s *Service) refreshStoredSession(
 	progress.Start(ctx, progress.StageSession, "使用 refresh_token 刷新会话…")
 	refreshed, err := refreshSession(ctx, resolved, conn, session)
 	if err != nil {
-		progress.OK(ctx, progress.StageSession, "刷新失败，重新登录")
-		return nil, false, nil
+		if errors.Is(err, connector.ErrUnsupported) || connector.IsAuthRejectedError(err) {
+			progress.OK(ctx, progress.StageSession, "刷新凭据已失效，转入重新登录")
+			return nil, false, nil
+		}
+		// 409/429/5xx/WAF/超时等非鉴权拒绝错误必须保留现有会话并交由退避控制，
+		// 严禁落入密码重登白烧 Turnstile 打码额度。
+		progress.Fail(ctx, progress.StageSession, err.Error())
+		return nil, false, err
 	}
 	if err := s.persistSession(c.ID, refreshed); err != nil {
 		progress.Fail(ctx, progress.StageSession, err.Error())
@@ -1601,6 +1659,11 @@ func (s *Service) ListAPIKeys(ctx context.Context, channelID uint, query connect
 	if err != nil {
 		return nil, err
 	}
+	if len(c.AssignedKeyIDs) > 0 {
+		return assignedPage(c, query, func(q connector.APIKeyQuery) (*connector.APIKeyPage, error) {
+			return conn.ListAPIKeys(ctx, resolved, session, q)
+		})
+	}
 	page, err := conn.ListAPIKeys(ctx, resolved, session, query)
 	if err != nil {
 		return nil, err
@@ -1638,6 +1701,9 @@ func (s *Service) CreateAPIKey(ctx context.Context, channelID uint, req connecto
 	if err != nil {
 		return nil, err
 	}
+	if len(c.AssignedKeyIDs) != 0 {
+		return s.createAssignedKey(ctx, c, resolved, conn, session, req)
+	}
 	key, err := conn.CreateAPIKey(ctx, resolved, session, req)
 	if err != nil {
 		return nil, err
@@ -1650,6 +1716,9 @@ func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64,
 	c, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
 	if err != nil {
 		return nil, err
+	}
+	if !c.AllowsKey(keyID) {
+		return nil, ErrUnassignedKey
 	}
 	key, err := conn.UpdateAPIKey(ctx, resolved, session, keyID, req)
 	if err != nil {
@@ -1664,6 +1733,9 @@ func (s *Service) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64)
 	if err != nil {
 		return err
 	}
+	if !c.AllowsKey(keyID) {
+		return ErrUnassignedKey
+	}
 	if err := conn.DeleteAPIKey(ctx, resolved, session, keyID); err != nil {
 		return err
 	}
@@ -1675,6 +1747,9 @@ func (s *Service) RevealAPIKey(ctx context.Context, channelID uint, keyID int64)
 	c, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
 	if err != nil {
 		return "", err
+	}
+	if !c.AllowsKey(keyID) {
+		return "", ErrUnassignedKey
 	}
 	key, err := conn.RevealAPIKey(ctx, resolved, session, keyID)
 	if err != nil {

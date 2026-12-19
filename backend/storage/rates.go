@@ -2,13 +2,19 @@ package storage
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-type Rates struct{ db *gorm.DB }
+type Rates struct {
+	db    *gorm.DB
+	owner string
+}
+
+func (r *Rates) ForInstance(id string) *Rates { return &Rates{db: InstanceRows(r.db, id), owner: id} }
 
 func NewRates(db *gorm.DB) *Rates { return &Rates{db: db} }
 
@@ -84,10 +90,6 @@ func (r *Rates) AppendChange(log *RateChangeLog) error {
 		log.ChangedAt = time.Now()
 	}
 	return r.db.Create(log).Error
-}
-
-func (r *Rates) DeleteSnapshot(channelID uint, modelName string) error {
-	return r.db.Where("channel_id = ? AND model_name = ?", channelID, modelName).Delete(&RateSnapshot{}).Error
 }
 
 // RateSyncBatch 描述单次倍率扫描后的增量持久化计划。
@@ -476,6 +478,8 @@ func (r *Rates) UpsertChannelCostDaily(s *ChannelCostDaily) error {
 }
 
 type UsageRecordInput struct {
+	RequestID       string
+	Model           string
 	UpstreamUsageID int64
 	APIKeyID        int64
 	OccurredAt      time.Time
@@ -500,7 +504,7 @@ func (r *Rates) CaptureChannelUsageRecords(channelID uint, costDate string, reco
 		if record.UpstreamUsageID <= 0 || record.APIKeyID < 0 || record.OccurredAt.IsZero() || record.OccurredAt.In(trendLocation).Format("2006-01-02") != costDate {
 			return false, fmt.Errorf("invalid upstream usage record or capture date")
 		}
-		rows = append(rows, ChannelUsageRecord{ChannelID: channelID, UpstreamUsageID: record.UpstreamUsageID, APIKeyID: record.APIKeyID, CostDate: costDate, OccurredAt: record.OccurredAt, ActualCost: record.ActualCost, Cost: record.Cost, CapturedAt: capturedAt})
+		rows = append(rows, ChannelUsageRecord{ChannelID: channelID, UpstreamUsageID: record.UpstreamUsageID, RequestID: record.RequestID, Model: record.Model, APIKeyID: record.APIKeyID, CostDate: costDate, OccurredAt: record.OccurredAt, ActualCost: record.ActualCost, Cost: record.Cost, CapturedAt: capturedAt})
 	}
 	created := false
 	err := r.db.Transaction(func(tx *gorm.DB) error {
@@ -716,38 +720,18 @@ func (r *Rates) FinalizeChannelCostDaily(channelID uint, costDate, closingBounda
 	return resultSource, err
 }
 
-func (r *Rates) saveChannelCostDaily(channelID uint, costDate string, cost float64, source string, syncedAt time.Time) (string, error) {
-	row := ChannelCostDaily{
-		ChannelID: channelID,
-		CostDate:  costDate,
-		Cost:      cost,
-		Source:    source,
-		SyncedAt:  syncedAt,
-	}
-	if err := r.db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "channel_id"}, {Name: "cost_date"}},
-		DoUpdates: clause.AssignmentColumns([]string{"cost", "source", "synced_at", "updated_at"}),
-	}).Create(&row).Error; err != nil {
-		return "", err
-	}
-	return source, nil
-}
-
-// DeleteBalanceSnapshotsBefore 删除 sampled_at < cutoff 的余额快照，返回删除行数。
+// DeleteBalanceSnapshotsBefore 分批删除 sampled_at < cutoff 的余额快照，返回删除行数。
 func (r *Rates) DeleteBalanceSnapshotsBefore(cutoff time.Time) (int64, error) {
-	res := r.db.Where("sampled_at < ?", cutoff).Delete(&BalanceSnapshot{})
-	return res.RowsAffected, res.Error
+	return BatchDeleteByID(r.db, &BalanceSnapshot{}, "sampled_at < ?", cutoff)
 }
 
-// DeleteCostSnapshotsBefore 删除 sampled_at < cutoff 的消费快照，返回删除行数。
+// DeleteCostSnapshotsBefore 分批删除 sampled_at < cutoff 的消费快照，返回删除行数。
 func (r *Rates) DeleteCostSnapshotsBefore(cutoff time.Time) (int64, error) {
-	res := r.db.Where("sampled_at < ?", cutoff).Delete(&CostSnapshot{})
-	return res.RowsAffected, res.Error
+	return BatchDeleteByID(r.db, &CostSnapshot{}, "sampled_at < ?", cutoff)
 }
 
 func (r *Rates) DeleteChannelReconciliationSnapshotsBefore(cutoff time.Time) (int64, error) {
-	res := r.db.Where("sampled_at < ?", cutoff).Delete(&ChannelReconciliationSnapshot{})
-	return res.RowsAffected, res.Error
+	return BatchDeleteByID(r.db, &ChannelReconciliationSnapshot{}, "sampled_at < ?", cutoff)
 }
 
 // BalanceHistory 倒序拉取余额历史。
@@ -910,6 +894,10 @@ ORDER BY day`, dayExpr, valueColumn, dayExpr, table)
 		return nil, false, fmt.Errorf("unsupported trend database: %s", r.db.Dialector.Name())
 	}
 
+	if r.owner != "" {
+		query = strings.Replace(query, "\n  WHERE ", "\n  WHERE channel_id IN (SELECT id FROM channels WHERE instance_id = ? AND archived_at IS NULL) AND ", 1)
+		args = append([]any{r.owner}, args...)
+	}
 	var rows []dailyLatestValue
 	if err := r.db.Raw(query, args...).Scan(&rows).Error; err != nil {
 		return nil, false, err

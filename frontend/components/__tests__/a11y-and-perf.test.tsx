@@ -58,7 +58,7 @@ vi.mock('@/lib/add-owned-site-context', () => ({
 }))
 
 vi.mock('@/lib/queries', () => ({
-  useAppVersion: () => ({ data: { title: 'OHLao Ops' }, loading: false }),
+  useAppVersion: () => ({ data: { title: 'OPS' }, loading: false }),
   useChannels: () => ({
     data: [
       {
@@ -271,7 +271,8 @@ describe('Accessibility, safe dialogs, and error resilience', () => {
         <AccountPoolsPage />
       </MemoryRouter>,
     )
-    expect(screen.getByText(/账号池与节点总览需接入主站数据源/)).toBeInTheDocument()
+    expect(screen.getByText('共享上游号池')).toBeInTheDocument()
+    expect(screen.getByText('CPA 号池甲')).toBeInTheDocument()
 
     mockIsMainInstance = false
     rerender(

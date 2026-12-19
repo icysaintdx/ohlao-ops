@@ -8,15 +8,17 @@ import {
 } from '@/lib/ops-navigation'
 
 describe('ops-navigation', () => {
-  it('exposes 4 clear workspace groups and 8 top-level navigation items', () => {
+  it('exposes 4 clear workspace groups and 9 top-level navigation items including optional overview', () => {
     expect(workspaceNavigationGroups.map((g) => g.label)).toEqual([
       '核心',
       '监控与调度',
       '渠道与倍率',
       '经营与财务',
     ])
+    expect(workspaceRouteCommands.some(route => route.path === '/overview')).toBe(true)
     expect(workspaceNavigation.map((item) => item.path)).toEqual([
       '/',
+      '/overview',
       '/autopilot',
       '/runtime',
       '/scheduler',
@@ -62,6 +64,7 @@ describe('ops-navigation', () => {
     expect(workspaceTitle('/rates')).toBe('渠道管理 · 倍率守护')
     expect(workspaceTitle('/channels/key-hub')).toBe('渠道管理 · 全网密钥池')
     expect(workspaceTitle('/channels/keys')).toBe('渠道管理 · 单渠道密钥')
+    expect(workspaceTitle('/channels/models')).toBe('渠道管理 · 上游模型广场')
     expect(workspaceTitle('/channels/pricing')).toBe('渠道管理 · 上游倍率核验')
     expect(workspaceTitle('/rates/pricing')).toBe('渠道管理 · 上游倍率核验')
     expect(workspaceTitle('/rates/auto-pricing')).toBe('渠道管理 · 自动调价')
@@ -83,11 +86,8 @@ describe('ops-navigation', () => {
     expect(channels?.children?.map((c) => c.path)).toEqual([
       '/channels',
       '/channels/key-hub',
-      '/channels/keys',
       '/channels/models',
-      '/channels/pricing',
       '/rates',
-      '/rates/auto-pricing',
     ])
     expect(analysis?.children?.map((c) => c.path)).toEqual(['/analysis', '/analysis/channels'])
     expect(ledger?.children?.map((c) => c.path)).toEqual([
@@ -103,6 +103,9 @@ describe('ops-navigation', () => {
     expect(commandPaths).toContain('/autopilot')
     expect(commandPaths).toContain('/channels/key-hub')
     expect(commandPaths).toContain('/channels/keys')
+    expect(commandPaths).toContain('/channels/models')
+    expect(commandPaths).toContain('/channels/pricing')
+    expect(commandPaths).toContain('/rates/auto-pricing')
     expect(commandPaths).toContain('/proxy-pools')
     expect(commandPaths).toContain('/captcha')
     expect(commandPaths).toContain('/notifications')

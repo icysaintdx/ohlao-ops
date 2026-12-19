@@ -1,5 +1,9 @@
 # OPS 流程与规则
 
+## 模型广场同步边界
+
+按渠道比较前先检查采集完整性。发现分页未结束、业务失败、缺项或空列表时，该渠道本轮报错并保留上次目录，不产生上下架记录；其他渠道继续同步。完整非空列表允许正常缩减（同渠道同分组内偶发重复条目按幂等去重处理）。真实清空与临时空响应无法区分时需人工核实；没有分页或总数字段的静默截断仍无法识别。
+
 本文件是当前实现的规则入口。公共机制只保留一个代码 owner，业务例外归对应流程。历史设计与验收从 Git 和发布记录追溯，不把退役方案继续列为运行规则。
 
 ## Runtime and pages
@@ -18,7 +22,7 @@
 
 主工作区与辅助页均在单页常驻悬浮液态玻璃外壳中切换，同时对所有历史兼容路径（如 `/operations` → `/rates`、`/ledger/today` → `/analysis`、`/monitor/runtime` → `/runtime`）保留透明兼容路由。`app-shell.tsx` 持有外壳与独立内容滚动区，`ops-navigation.ts` 统一导航分组与位置标题，`workspace-sidebar.tsx` 持有左侧分组入口、折叠、GitHub 仓外链与版本作者徽章；`monitor-header.tsx` 保留实例切换、刷新、主题切换与添加站点操作。桌面导航可完全隐藏并记住选择，手机使用同一导航的抽屉。切页只替换内容，隐藏导航不触发采集或重新读取数据。前端业务面板与类型按域拆分为 `frontend/features/{operations,ledger,pools,scheduler,settings}/` 与 `frontend/lib/types/`（`api-types.ts` 保留全量 barrel 导出），按路由及重型设置弹窗（`Suspense` + `lazy`）按需加载独立 chunk。
 
-视觉真实消费自研 MIT 开源设计系统 OHLao Craft UI **`@ai-design-system/{tokens,styles,effects,stream,react}@1.6.0`**（锁定 tgz 存于 `frontend/vendor/`）。全站默认启用 **`data-ui-design="liquid-glass"`** 与 **`glacier`（冰川青蓝）配色**，在 `globals.css` 导入 `layered.css` 并将 `--radius-lg`/`--radius-xl` 严格对齐 `--ui-panel-radius`、控件 `--radius`/`--radius-md` 对齐 `--ui-radius`，彻底消除上下圆角/直角混用的几何割裂。`theme-provider.tsx` 与顶栏「外观与主题」菜单支持 6 套 4 字视觉语言（液态玻璃 `liquid-glass` / 经典极简 `base` / 极简线框 `geist` / 轻盈层级 `astryx` / 柔光纸感 `soft` / 硬朗仪表 `industrial`）、6 套配色（冰川青蓝 / 黑金流光 / 中性墨黑 / 钴蓝 / 翡翠绿 / 暮紫）、4 套本地离线字体（极简现代 `geist` / 系统原生 `system` / 雅致衬线 `editorial` / 极客等宽 `mono`）、舒适/紧凑双信息密度、零闪屏明暗/主题切换（`withThemeTransition`）、全站静止自动隐藏双向滑条，以及桌面端无边框窗口拖拽与移动端 `100dvh` 安全区自适应；基础行为复用 `frontend/components/ui` 的 React/Radix 控件，新引导与降级模块（`OnboardingGuide`、`Sub2APIRequiredNotice`）直接消费 `@ai-design-system/react/core` 原语。
+视觉真实消费自研 MIT 开源设计系统 OHLao Craft UI **`@ai-design-system/{tokens,styles,effects,stream,react}@1.23.0`**（锁定 tgz 存于 `frontend/vendor/`）。全站默认启用 **`data-ui-design="liquid-glass"`** 与 **`glacier`（冰川青蓝）配色**，在 `globals.css` 导入 `layered.css` 并将 `--radius-lg`/`--radius-xl` 严格对齐 `--ui-panel-radius`、控件 `--radius`/`--radius-md` 对齐 `--ui-radius`，彻底消除上下圆角/直角混用的几何割裂。`theme-provider.tsx` 与顶栏「外观与主题」菜单支持 6 套 4 字视觉语言（液态玻璃 `liquid-glass` / 经典极简 `base` / 极简线框 `geist` / 轻盈层级 `astryx` / 柔光纸感 `soft` / 硬朗仪表 `industrial`）、6 套配色（冰川青蓝 / 黑金流光 / 中性墨黑 / 钴蓝 / 翡翠绿 / 暮紫）、4 套本地离线字体（极简现代 `geist` / 系统原生 `system` / 雅致衬线 `editorial` / 极客等宽 `mono`）、舒适/紧凑双信息密度、零闪屏明暗/主题切换（`withThemeTransition`）、全站静止自动隐藏双向滑条，以及桌面端无边框窗口拖拽与移动端 `100dvh` 安全区自适应；基础行为复用 `frontend/components/ui` 的 React/Radix 控件，新引导与降级模块（`OnboardingGuide`、`Sub2APIRequiredNotice`）直接消费 `@ai-design-system/react/core` 原语。
 
 未接入 Sub2API 的新站或纯上游监控模式通过 `/api/system/capabilities` 自动识别能力边界：首页仅展示“开始使用 3 步引导”与上游渠道指标，禁用无效的 Sub2API 查询，动态调度、经营闭环、套餐账与账号池页面平滑展示 `Sub2APIRequiredNotice` 接入指南而不出现红框报错。
 
@@ -38,7 +42,7 @@
 | 安全威胁巡检与概览缓存 | `backend/security/engine.go`、`backend/api/ohlao_security.go` | 只读巡检 8 维威胁并支持多渠道冷却报警；单次批量查询 `information_schema.tables` + 5 分钟连接池级缓存；`/api/ohlao/security/overview` 提供 10s 短缓存与并发合并，并在 `ack`/手动扫描/保存策略时即时失效 |
 | 统一通知策略与运维推送 | `backend/runtimeconfig/runtime.go` (`BuildNotifyPolicy`)、`backend/notify/` | 冷启动与配置热重载共用 `BuildNotifyPolicy`（含 `RateMarginInversionCooldown`、P0/P1/P2 分级、夜间免打扰 Quiet Hours、相关度降噪与 `PublicBaseURL` 深链注入）；Webhook 原生支持 `ops_bot` 与 JSON 转义 `custom_json` 模板 |
 | 无人值守止损与全网密钥资产池 | `backend/api/ohlao_autopilot.go`、`backend/api/ohlao_key_hub.go`、`backend/storage/autopilot.go` | 全网跨渠道上游 Key 快照与 Fail-Safe 删/增/改价 diff、折后净毛利止损与 Sub2API `accounts.rate_multiplier` 自动回写、实测暗涨熔断器、分组利润与多上游厂商容灾矩阵、预备池审批与 T1 自动补位、10 分钟爆炸半径熔断护栏、全站安全 `/v1/models` 同步（保留自定义别名）、一键采纳/一键回滚审计与晨/晚定时值班简报 |
-| 内部屏蔽账号与多站隔离 | `backend/api/accounting_source.go`、`backend/config/config.go`、`backend/storage/owned_sites.go` | `accounting.internalUserEmails` 与 `OHLAO_INTERNAL_USER_EMAILS` 联动排重统计并支持界面可视化热更新；`OwnedSite.site_role`（`site` / `pool`）严格隔离独立副站与接入号池 |
+| 内部屏蔽账号与多站隔离 | `backend/api/accounting_source.go`、`backend/config/config.go`、`backend/storage/owned_sites.go`、`backend/api/owned_site_newapi_snapshot.go` | `accounting.internalUserEmails` 与 `OHLAO_INTERNAL_USER_EMAILS` 联动排重统计并支持界面可视化热更新；`OwnedSite.site_role`（`site` / `pool`）严格隔离独立副站与接入号池；NewAPI 独立实例支持单站加密凭据（Admin HTTP API 读写 / 单站独立 PG 只读 DSN）与 `/pools` 渠道采集，并通过 5 分钟定时站点巡检维持状态新鲜 |
 | 系统能力发现接口 | `backend/api/capabilities.go`、`frontend/lib/queries.ts` | `GET /api/system/capabilities` 输出 `app_title`、`version`、`database_driver`、`auth_enabled`、`sub2api_configured`、`sub2api_connected`、`sub2api_writer_mode` 及任务心跳，驱动前端按能力优雅降级 |
 | 后台任务生命周期 | `backend/jobs/runner.go`、`cmd/server/main.go` | 统一周期任务注册、心跳观测与受控停止；停机按 `srv.Shutdown` → `jobRunner.Stop` → `sch.Stop` → `cpuGuard.Stop` → `apiDeps.WaitAsync` → `CloseExternalDatabases` → `sqlDB.Close` 顺序收口 |
 | 运行热态聚合缓存 | `backend/api/ohlao_hot_state.go` | `loadOHLaoRuntimeHotState` 并发聚合查询并接入 8s TTL 本地缓存 + `singleflight` 合并防击穿，可选由 `jobs.Runner` 后台周期预热 |

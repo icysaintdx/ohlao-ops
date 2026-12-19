@@ -193,6 +193,7 @@ func saveOHLaoAutopilotPolicy(ctx context.Context, db *gorm.DB, in OHLaoAutopilo
 
 // OHLaoGroupEconomicsAccount describes a live account inside one Sub2API group.
 type OHLaoGroupEconomicsAccount struct {
+	mapping           supplyMapping
 	AccountID         int64   `json:"account_id"`
 	AccountName       string  `json:"account_name"`
 	ProviderHost      string  `json:"provider_host"`
@@ -209,20 +210,28 @@ type OHLaoGroupEconomicsAccount struct {
 
 // OHLaoStandbyCandidate describes an approved or eligible key that can reinforce a group.
 type OHLaoStandbyCandidate struct {
-	ChannelID       uint     `json:"channel_id"`
-	ChannelName     string   `json:"channel_name"`
-	UpstreamKeyID   int64    `json:"upstream_key_id"`
-	KeyName         string   `json:"key_name"`
-	UpstreamGroup   string   `json:"upstream_group"`
-	EffectiveRatio  float64  `json:"effective_ratio"`
-	ProjectedMargin float64  `json:"projected_margin_pct"`
-	StandbyApproved bool     `json:"standby_approved"`
-	LinkedAccountID int64    `json:"linked_account_id,omitempty"`
-	CapabilityTags  []string `json:"capability_tags,omitempty"`
+	DefaultMargin      float64  `json:"default_margin_pct"`
+	ConservativeMargin *float64 `json:"conservative_margin_pct,omitempty"`
+	Review             string   `json:"review,omitempty"`
+	ChannelID          uint     `json:"channel_id"`
+	ChannelName        string   `json:"channel_name"`
+	UpstreamKeyID      int64    `json:"upstream_key_id"`
+	KeyName            string   `json:"key_name"`
+	UpstreamGroup      string   `json:"upstream_group"`
+	EffectiveRatio     float64  `json:"effective_ratio"`
+	ProjectedMargin    float64  `json:"projected_margin_pct"`
+	StandbyApproved    bool     `json:"standby_approved"`
+	LinkedAccountID    int64    `json:"linked_account_id,omitempty"`
+	CapabilityTags     []string `json:"capability_tags,omitempty"`
 }
 
 // OHLaoGroupEconomicsRow is the per-group profit & redundancy health card.
 type OHLaoGroupEconomicsRow struct {
+	Coverage               supplyCoverage               `json:"coverage"`
+	Pricing                supplyPricing                `json:"pricing"`
+	ConservativeMargin     *float64                     `json:"conservative_margin_pct,omitempty"`
+	MinMargin              float64                      `json:"min_margin_pct"`
+	ReviewCandidates       []OHLaoStandbyCandidate      `json:"review_candidates,omitempty"`
 	GroupID                int64                        `json:"group_id"`
 	GroupName              string                       `json:"group_name"`
 	Platform               string                       `json:"platform"`
@@ -639,6 +648,11 @@ func upsertAutopilotAction(ctx context.Context, opsDB *gorm.DB, action *storage.
 			existing.Summary = action.Summary
 			existing.DeepLink = action.DeepLink
 			existing.EstimatedImpact = action.EstimatedImpact
+			if action.Kind == autopilotKindSingleProviderRisk {
+				existing.AccountID = action.AccountID
+				existing.ChannelID = action.ChannelID
+				existing.UpstreamKeyID = action.UpstreamKeyID
+			}
 			existing.ActionPayloadJSON = action.ActionPayloadJSON
 			existing.UpdatedAt = now
 			return false, opsDB.WithContext(ctx).Save(&existing).Error
@@ -825,11 +839,11 @@ func buildOHLaoGroupEconomicsMatrix(
 		for _, ct := range contracts {
 			contractsByGroup[ct.GroupID] = ct
 		}
-		if err := opsDB.WithContext(ctx).Where("upstream_status = 1 AND missing_streak = 0 AND health_flag NOT IN ?", []string{"disabled", "removed"}).Find(&keySnapshots).Error; err != nil {
+		if err := storage.InstanceRows(opsDB.WithContext(ctx), "main").Where("upstream_status = 1 AND missing_streak = 0 AND health_flag NOT IN ?", []string{"disabled", "removed"}).Find(&keySnapshots).Error; err != nil {
 			return nil, err
 		}
 		var channels []storage.Channel
-		if opsDB.WithContext(ctx).Where("archived_at IS NULL").Find(&channels).Error == nil {
+		if opsDB.WithContext(ctx).Where("instance_id = ? AND archived_at IS NULL", "main").Find(&channels).Error == nil {
 			for _, ch := range channels {
 				qRate := effectiveChannelQuotaCNYRate(ch, defaultQuotaCNY)
 				factor := effectiveChannelDiscountRate(ch.DiscountRate)
@@ -857,6 +871,7 @@ func buildOHLaoGroupEconomicsMatrix(
 
 	// Query active Sub2API groups.
 	type subGroup struct {
+		Allowlist   string
 		ID          int64
 		Name        string
 		Platform    string
@@ -865,24 +880,47 @@ func buildOHLaoGroupEconomicsMatrix(
 		SortOrder   int
 	}
 	groups := make([]subGroup, 0)
+	allowlistExpr := "'{}'"
+	if gExists, gReadable, gTable, gErr := probeSub2TableColumns(ctx, subDB, "groups", "model_allowlist"); gErr != nil {
+		return nil, translateSub2DBError(gErr)
+	} else if !gTable {
+		return nil, errors.New("主站数据库缺少 groups 表")
+	} else if gExists["model_allowlist"] {
+		if !gReadable["model_allowlist"] {
+			return nil, errors.New("主站数据库只读权限不足：缺少 groups(model_allowlist) 的 SELECT 权限，请在系统设置运行只读权限自检")
+		}
+		allowlistExpr = "coalesce(model_allowlist::text, '{}')"
+	}
 	gRows, err := subDB.QueryContext(ctx, `
 		select id, coalesce(name, ''), coalesce(platform, ''), coalesce(rate_multiplier, 0),
-		       coalesce(description, ''), coalesce(sort_order, 0)
+		       coalesce(description, ''), coalesce(sort_order, 0), `+allowlistExpr+`
 		from groups
 		where deleted_at is null and status = 'active'
 		order by platform asc, sort_order asc, id asc
 	`)
 	if err != nil {
-		return nil, err
+		return nil, translateSub2DBError(err)
 	}
 	for gRows.Next() {
 		var g subGroup
-		if gRows.Scan(&g.ID, &g.Name, &g.Platform, &g.SellRate, &g.Description, &g.SortOrder) == nil {
-			groups = append(groups, g)
+		if gRows.Scan(&g.ID, &g.Name, &g.Platform, &g.SellRate, &g.Description, &g.SortOrder, &g.Allowlist) != nil {
+			gRows.Close()
+			return nil, errors.New("无法读取分组模型规则")
 		}
+		groups = append(groups, g)
+	}
+	if err := gRows.Err(); err != nil {
+		gRows.Close()
+		return nil, translateSub2DBError(err)
 	}
 	gRows.Close()
-
+	demand := loadSupplyDemand(ctx, subDB)
+	overrides, overrideReason := loadSupplyOverrides(ctx, subDB)
+	history := loadSupplyHistory(ctx, subDB)
+	passthroughSQL, err := buildSupplyPassthroughSQL(ctx, subDB)
+	if err != nil {
+		return nil, err
+	}
 	// Query active schedulable account-group memberships.
 	accountsByGroup := map[int64][]OHLaoGroupEconomicsAccount{}
 	mRows, err := subDB.QueryContext(ctx, `
@@ -890,12 +928,9 @@ func buildOHLaoGroupEconomicsMatrix(
 		       coalesce(a.priority, 100), coalesce(ag.priority, a.priority, 100),
 		       coalesce(a.rate_multiplier, 0),
 		       coalesce(a.credentials->>'base_url', ''),
-		       case
-		         when jsonb_typeof(a.credentials->'model_mapping') = 'object'
-		         then (select count(*) from jsonb_object_keys(a.credentials->'model_mapping'))
-		         else 0
-		       end as mapping_cnt
-		from account_groups ag
+		       coalesce(a.credentials->'model_mapping','{}'::jsonb)::text,
+               `+passthroughSQL+`
+        from account_groups ag
 		join accounts a on a.id = ag.account_id
 		where a.deleted_at is null
 		  and a.status = 'active'
@@ -906,16 +941,20 @@ func buildOHLaoGroupEconomicsMatrix(
 		order by ag.group_id asc, ag.priority asc, a.id asc
 	`)
 	if err != nil {
-		return nil, err
+		return nil, translateSub2DBError(err)
 	}
 	for mRows.Next() {
 		var gid int64
 		var acc OHLaoGroupEconomicsAccount
-		var baseURL string
-		if mRows.Scan(&gid, &acc.AccountID, &acc.AccountName, &acc.AccountType, &acc.Priority, &acc.GroupPriority, &acc.RateMultiplier, &baseURL, &acc.ModelMappingCount) != nil {
-			continue
+		var baseURL, rawMapping string
+		var unrestricted bool
+		if err := mRows.Scan(&gid, &acc.AccountID, &acc.AccountName, &acc.AccountType, &acc.Priority, &acc.GroupPriority, &acc.RateMultiplier, &baseURL, &rawMapping, &unrestricted); err != nil {
+			mRows.Close()
+			return nil, err
 		}
-		acc.ProviderHost = providerHostFromURL(baseURL, acc.AccountType)
+		acc.mapping = decodeSupplyMapping(rawMapping, unrestricted)
+		acc.ModelMappingCount = len(acc.mapping)
+		acc.ProviderHost = providerHostFromURL(baseURL, "")
 		eff := acc.RateMultiplier
 		if factor, ok := channelDiscountByHost[acc.ProviderHost]; ok && factor > 0 && acc.AccountType == "apikey" {
 			// If account.rate_multiplier is already synced to effective cost, avoid double-discounting
@@ -937,25 +976,27 @@ func buildOHLaoGroupEconomicsMatrix(
 
 	candidateAccounts, err := loadChannelKeyAccountRows(ctx, subDB)
 	if err != nil {
-		return nil, err
+		return nil, translateSub2DBError(err)
 	}
 	eligibleStandby := map[int64]ohlaoAccountKeyBaseline{}
-	eligibleRows, err := subDB.QueryContext(ctx, `select id from accounts
-		where deleted_at is null and status='active' and schedulable=true and type='apikey'
+	eligibleRows, err := subDB.QueryContext(ctx, `select a.id,coalesce(a.credentials->'model_mapping','{}'::jsonb)::text,`+passthroughSQL+` from accounts a
+ where deleted_at is null and status='active' and schedulable=true and type='apikey'
 		and (temp_unschedulable_until is null or temp_unschedulable_until<=now())
 		and (rate_limit_reset_at is null or rate_limit_reset_at<=now())
 		and (overload_until is null or overload_until<=now())`)
 	if err != nil {
-		return nil, err
+		return nil, translateSub2DBError(err)
 	}
-	eligibleIDs := map[int64]bool{}
+	eligibleIDs := map[int64]supplyMapping{}
 	for eligibleRows.Next() {
 		var id int64
-		if err := eligibleRows.Scan(&id); err != nil {
+		var raw string
+		var unrestricted bool
+		if err := eligibleRows.Scan(&id, &raw, &unrestricted); err != nil {
 			eligibleRows.Close()
 			return nil, err
 		}
-		eligibleIDs[id] = true
+		eligibleIDs[id] = decodeSupplyMapping(raw, unrestricted)
 	}
 	if err := eligibleRows.Err(); err != nil {
 		eligibleRows.Close()
@@ -963,7 +1004,7 @@ func buildOHLaoGroupEconomicsMatrix(
 	}
 	eligibleRows.Close()
 	for _, a := range candidateAccounts {
-		if eligibleIDs[a.Baseline.ID] {
+		if _, ok := eligibleIDs[a.Baseline.ID]; ok {
 			eligibleStandby[a.Baseline.ID] = a.Baseline
 		}
 	}
@@ -990,12 +1031,17 @@ func buildOHLaoGroupEconomicsMatrix(
 			}
 		}
 
-		netSell := roundAutoPricingFloat(g.SellRate * (1 - policy.SellerDiscountFactorPct/100.0))
+		price := evaluateSupplyPrice(g.SellRate, policy.SellerDiscountFactorPct, ct, overrides, history, g.ID, overrideReason)
+		netSell := roundAutoPricingFloat(price.defaultNet)
 		accs := accountsByGroup[g.ID]
+		if accs == nil {
+			accs = []OHLaoGroupEconomicsAccount{}
+		}
 		// Skip empty/test shell groups that have no active accounts, no explicit supply contract, and no recent 7d traffic.
 		if len(accs) == 0 && !hasContract && !groupHasRecentUsage(ctx, subDB, g.ID) {
 			continue
 		}
+		coverage := newSupplyCoverage(parseJSONStringSlice(ct.RequiredModelsJSON), demand[g.ID], g.Allowlist).count(accs, 0, minProviders)
 		providers := map[string]bool{}
 		minCost := 0.0
 		maxCost := 0.0
@@ -1076,20 +1122,18 @@ func buildOHLaoGroupEconomicsMatrix(
 				}
 			}
 			if !isLowPrioNonLossFallback {
-				remProviders := map[string]bool{}
+				remaining := coverage.count(accs, dragAcc.AccountID, minProviders)
 				remMaxCost := 0.0
 				for i, a := range accs {
 					if i == mostExpIdx {
 						continue
 					}
-					if a.ProviderHost != "" {
-						remProviders[a.ProviderHost] = true
-					}
+
 					if remMaxCost == 0 || a.EffectiveCost > remMaxCost {
 						remMaxCost = a.EffectiveCost
 					}
 				}
-				if len(remProviders) >= minProviders && len(accs)-1 >= ct.MinAvailable && netSell > 0 {
+				if remaining.Minimum >= minProviders && len(accs)-1 >= ct.MinAvailable && netSell > 0 {
 					newMarginPct := math.Round(((netSell-remMaxCost)/netSell)*1000) / 10
 					if newMarginPct-worstNetMarginPct >= 8.0 {
 						costDragID = dragAcc.AccountID
@@ -1101,18 +1145,12 @@ func buildOHLaoGroupEconomicsMatrix(
 		}
 
 		// Find cross-provider standby/eligible candidates from upstream key snapshots.
+		var reviews []OHLaoStandbyCandidate
 		standbyCandidates := make([]OHLaoStandbyCandidate, 0)
 		for _, snap := range keySnapshots {
 			if snap.EffectiveRatio <= 0 || !strings.EqualFold(snap.InferredPlatform, g.Platform) ||
 				snap.HealthFlag == "disabled" || snap.HealthFlag == "removed" ||
 				(!snap.UnlimitedQuota && snap.RemainQuota <= 0) || snap.LastSeenAt.Before(time.Now().Add(-15*time.Minute)) {
-				continue
-			}
-			if netSell <= 0 {
-				continue
-			}
-			projMargin := math.Round(((netSell-snap.EffectiveRatio)/netSell)*1000) / 10
-			if projMargin < minMarginPct {
 				continue
 			}
 			// Skip keys already linked to this group.
@@ -1150,11 +1188,11 @@ func buildOHLaoGroupEconomicsMatrix(
 				if !eligible || identities[aid] == "" || identities[aid] != autopilotAccountIdentity(a) || !strings.EqualFold(a.Platform, g.Platform) {
 					continue
 				}
-				provider := providerHostFromURL(a.BaseURL, "apikey")
+				provider := providerHostFromURL(a.BaseURL, "")
 				if ch, ok := channelMetaByHost[provider]; ok {
 					provider = providerHostFromURL(ch.SiteURL, "apikey")
 				}
-				if providers[provider] {
+				if provider == "" || providers[provider] {
 					continue
 				}
 				alreadyMember := false
@@ -1166,44 +1204,39 @@ func buildOHLaoGroupEconomicsMatrix(
 				if alreadyMember {
 					continue
 				}
-				if required := parseJSONStringSlice(ct.RequiredModelsJSON); len(required) > 0 {
-					var raw []byte
-					if err := subDB.QueryRowContext(ctx, `select credentials->'model_mapping' from accounts where id=$1`, aid).Scan(&raw); err != nil {
-						continue
-					}
-					var mapping map[string]string
-					if json.Unmarshal(raw, &mapping) != nil {
-						continue
-					}
-					complete := true
-					for _, model := range required {
-						if strings.TrimSpace(mapping[model]) == "" {
-							complete = false
-						}
-					}
-					if !complete {
-						continue
-					}
+				if !coverage.covers(eligibleIDs[aid]) {
+					continue
 				}
-
 				linkedAccID = aid
 				break
 			}
 			if linkedAccID == 0 {
 				continue
 			}
-			standbyCandidates = append(standbyCandidates, OHLaoStandbyCandidate{
+			candidate := OHLaoStandbyCandidate{
 				ChannelID:       snap.ChannelID,
 				ChannelName:     snap.ChannelName,
 				UpstreamKeyID:   snap.UpstreamKeyID,
 				KeyName:         snap.KeyName,
 				UpstreamGroup:   snap.UpstreamGroup,
 				EffectiveRatio:  snap.EffectiveRatio,
-				ProjectedMargin: projMargin,
+				ProjectedMargin: supplyMargin(price.selectedNet, snap.EffectiveRatio), DefaultMargin: supplyMargin(price.defaultNet, snap.EffectiveRatio), ConservativeMargin: price.margin(snap.EffectiveRatio),
 				StandbyApproved: (snap.StandbyApproved || explicitForGroup) && snap.ChannelBalance != nil && *snap.ChannelBalance > 0 && (!hasContract || ct.StandbyAutoPromote),
 				LinkedAccountID: linkedAccID,
 				CapabilityTags:  snapTags,
-			})
+			}
+			if !price.admit(snap.EffectiveRatio, minMarginPct) {
+				candidate.StandbyApproved = false
+				candidate.Review = price.Reason
+				if candidate.Review == "" {
+					candidate.Review = "保守毛利低于准入线"
+				}
+				if len(reviews) < 5 {
+					reviews = append(reviews, candidate)
+				}
+				continue
+			}
+			standbyCandidates = append(standbyCandidates, candidate)
 		}
 		sort.Slice(standbyCandidates, func(i, j int) bool {
 			if standbyCandidates[i].StandbyApproved != standbyCandidates[j].StandbyApproved {
@@ -1221,7 +1254,21 @@ func buildOHLaoGroupEconomicsMatrix(
 			issues = append(issues, fmt.Sprintf("可用账号不足（%d/%d 个）", len(accs), ct.MinAvailable))
 			healthLevel = "warning"
 		}
-		singleProvider := len(providers) < minProviders
+		singleProvider := coverage.Minimum < minProviders
+		if coverage.Pending {
+			issues = append(issues, "覆盖待核，无法确认的来源未计入")
+		}
+		if len(coverage.Missing) > 0 {
+			issues = append(issues, "缺备用模型："+strings.Join(coverage.Missing, "、"))
+		}
+		if price.Reason != "" {
+			issues = append(issues, price.Reason)
+		} else if len(accs) > 0 && !price.admit(maxCost, minMarginPct) {
+			issues = append(issues, "保守毛利低于准入线，请复核专属价")
+		}
+		if len(issues) > 0 {
+			healthLevel = "warning"
+		}
 		if len(accs) == 0 {
 			issues = append(issues, "无可用活跃账号")
 			healthLevel = "critical"
@@ -1231,7 +1278,7 @@ func buildOHLaoGroupEconomicsMatrix(
 				healthLevel = "critical"
 			}
 			if singleProvider {
-				issues = append(issues, fmt.Sprintf("独立上游不足（%d/%d 家）", len(providers), minProviders))
+				issues = append(issues, fmt.Sprintf("独立上游不足（%d/%d 家）", coverage.Minimum, minProviders))
 				if healthLevel != "critical" {
 					healthLevel = "warning"
 				}
@@ -1263,17 +1310,17 @@ func buildOHLaoGroupEconomicsMatrix(
 		}
 
 		rows = append(rows, OHLaoGroupEconomicsRow{
-			GroupID:                g.ID,
-			GroupName:              g.Name,
-			Platform:               g.Platform,
-			SellRate:               roundAutoPricingFloat(g.SellRate),
-			NetSellRate:            netSell,
-			MinCost:                roundAutoPricingFloat(minCost),
-			MaxCost:                roundAutoPricingFloat(maxCost),
-			WorstSpread:            worstSpread,
-			WorstNetMarginPct:      worstNetMarginPct,
-			ActiveAccounts:         len(accs),
-			UniqueProviders:        len(providers),
+			GroupID:           g.ID,
+			GroupName:         g.Name,
+			Platform:          g.Platform,
+			SellRate:          roundAutoPricingFloat(g.SellRate),
+			NetSellRate:       netSell,
+			MinCost:           roundAutoPricingFloat(minCost),
+			MaxCost:           roundAutoPricingFloat(maxCost),
+			WorstSpread:       worstSpread,
+			WorstNetMarginPct: worstNetMarginPct,
+			ActiveAccounts:    len(accs),
+			UniqueProviders:   coverage.Minimum, Coverage: coverage, Pricing: price, MinMargin: minMarginPct, ConservativeMargin: price.margin(maxCost), ReviewCandidates: reviews,
 			MinUniqueProviders:     minProviders,
 			SingleProviderRisk:     singleProvider,
 			PriorityInverted:       priorityInverted,
@@ -1318,9 +1365,8 @@ func isExcludedFreeAccountName(name string) bool {
 
 // RunOHLaoAutopilotCycle runs one ordered single-loop reconciliation:
 // customer sample hints -> group matrix diagnostics -> T0 stop-loss/priority rebalance -> T1 standby promotion.
+// All slow upstream HTTP reads run outside autopilotMutationMu so manual actions never stall behind periodic scans.
 func RunOHLaoAutopilotCycle(ctx context.Context, d *Deps, trigger string) (ohlaoAutopilotRunResult, error) {
-	autopilotMutationMu.Lock()
-	defer autopilotMutationMu.Unlock()
 	now := time.Now()
 	res := ohlaoAutopilotRunResult{
 		Notes: []string{},
@@ -1334,20 +1380,13 @@ func RunOHLaoAutopilotCycle(ctx context.Context, d *Deps, trigger string) (ohlao
 	if !policy.Enabled {
 		res.Notes = append(res.Notes, "智能调控自动执行已关闭，仅扫描并生成待办建议")
 	}
-	if expired, expErr := expireStaleAutopilotActions(ctx, d.DB, now); expErr != nil {
-		res.Notes = append(res.Notes, "清理过期待办失败："+expErr.Error())
-	} else if expired > 0 {
-		res.Notes = append(res.Notes, fmt.Sprintf("已归档 %d 条超过 24 小时未更新的旧待办", expired))
-	}
 
 	subDB, err := openSub2DB(ctx)
 	if err != nil {
 		return res, err
 	}
-	writer := newSub2APIWriter()
-	canWrite := !sub2api.WriteDisabled() && autopilotNetPolicyActive(policy)
 
-	// 1. Official provider status guard check (prevents false-positive auto-pauses during official outages).
+	// 1. Official provider status guard check (read-only external HTTP, outside mutation lock).
 	if policy.OfficialOutageGuardEnabled {
 		offMap := defaultOHLaoOfficialCache.Get(ctx, false)
 		for prov, snap := range offMap {
@@ -1361,9 +1400,49 @@ func RunOHLaoAutopilotCycle(ctx context.Context, d *Deps, trigger string) (ohlao
 		}
 	}
 
+	// Pre-collect real-pricing + rate-monitor snapshots outside the mutation lock so user clicks never block on upstream HTTP.
+	var prefetchedRealPricing *ohlaoRealModelPricingSnapshot
+	var prefetchedRateItems []ohlaoRateMonitorItem
+	if policy.RealCostBreakerEnabled && d.Channels != nil {
+		defaultQuotaCNY, localQuotaCNY, officialUSDCNY := ohlaoQuotaExchangeRates()
+		rates := ohlaoRealPricingExchangeRates{
+			DefaultQuotaCNYRate: defaultQuotaCNY,
+			LocalQuotaCNYRate:   localQuotaCNY,
+			OfficialUSDCNYRate:  officialUSDCNY,
+		}
+		if snap, snapErr := buildOHLaoRealModelPricingSnapshot(ctx, d, nil, rates, false); snapErr == nil && snap.Sub2APIConnected {
+			snapCopy := snap
+			prefetchedRealPricing = &snapCopy
+			if accounts, accErr := loadOHLaoAccountKeyBaselines(ctx, subDB); accErr == nil {
+				if exempt, exErr := loadOHLaoRateGuardExemptAccountIDs(ctx, d.DB); exErr == nil {
+					markOHLaoRateGuardExemptions(accounts, exempt)
+				}
+				if channels, chErr := d.Channels.ForInstance("main").ListMonitorEnabled(); chErr == nil {
+					prefetchedRateItems, _ = buildOHLaoRateMonitorItems(ctx, d, channels, accounts, nil)
+				}
+			}
+		}
+	}
+
+	// Enter mutation critical section only after all slow upstream HTTP fetches finish.
+	autopilotMutationMu.Lock()
+	defer autopilotMutationMu.Unlock()
+
+	// Reload policy under lock in case user changed mode during HTTP fetch.
+	policy = loadOHLaoAutopilotPolicy(ctx, d.DB)
+	res.Mode = policy.Mode
+	if expired, expErr := expireStaleAutopilotActions(ctx, d.DB, now); expErr != nil {
+		res.Notes = append(res.Notes, "清理过期待办失败："+expErr.Error())
+	} else if expired > 0 {
+		res.Notes = append(res.Notes, fmt.Sprintf("已归档 %d 条超过 24 小时未更新的旧待办", expired))
+	}
+
+	writer := newSub2APIWriter()
+	canWrite := !sub2api.WriteDisabled() && autopilotNetPolicyActive(policy)
+
 	// Customer sample hints remain advisory even when other automation is enabled.
 	if policy.RealCostBreakerEnabled {
-		tripped, pendingCnt := runRealCostSurgeBreaker(ctx, d, subDB, writer, policy, canWrite)
+		tripped, pendingCnt := runRealCostSurgeBreakerWithPrefetch(ctx, d, subDB, writer, policy, canWrite, prefetchedRealPricing, prefetchedRateItems)
 		res.RealCostTripped = tripped
 		res.AutoAppliedCount += tripped
 		res.PendingCreated += pendingCnt
@@ -1496,7 +1575,8 @@ func RunOHLaoAutopilotCycle(ctx context.Context, d *Deps, trigger string) (ohlao
 				}
 			}
 			promoted := false
-			if canWrite && policy.Mode == autopilotModeFull && policy.AutoStandbyPromoteEnabled && !locked && bestStandby != nil {
+			if canWrite && policy.Mode == autopilotModeFull && policy.AutoStandbyPromoteEnabled && !locked && bestStandby != nil &&
+				confirmStandby(ctx, d.DB, subDB, row.GroupID, bestStandby.LinkedAccountID, bestStandby.ChannelID, bestStandby.UpstreamKeyID, true) {
 				if _, blastTripped := checkAutopilotBlastRadius(ctx, d.DB, policy); blastTripped {
 					res.BlastRadiusTripped = true
 					dispatchBlastRadiusBreakerAlert(ctx, d, policy)
@@ -1581,19 +1661,21 @@ func RunOHLaoAutopilotCycle(ctx context.Context, d *Deps, trigger string) (ohlao
 					sev = notify.SeverityP0
 					title = fmt.Sprintf("分组断流风险：%s 当前无可用活跃账号", row.GroupName)
 				}
+				var choice OHLaoStandbyCandidate
 				if actionableStandby != nil {
+					choice = *actionableStandby
 					nextHint = fmt.Sprintf("推荐备胎：%s · %s（折后 %.4fx，预计净毛利 %.1f%%）", actionableStandby.ChannelName, actionableStandby.UpstreamGroup, actionableStandby.EffectiveRatio, actionableStandby.ProjectedMargin)
 					payload = map[string]any{"op": "promote_standby", "account_id": actionableStandby.LinkedAccountID, "group_id": row.GroupID}
 					deepLink = fmt.Sprintf("/autopilot?group_id=%d", row.GroupID)
 				}
 				payloadBytes, _ := json.Marshal(payload)
 				if created, _ := upsertAutopilotAction(ctx, d.DB, &storage.OHLaoAutopilotAction{
-					DedupKey:          dedupKey,
-					Kind:              autopilotKindSingleProviderRisk,
-					Severity:          sev,
-					Status:            autopilotStatusPending,
-					Title:             title,
-					Summary:           nextHint,
+					DedupKey: dedupKey,
+					Kind:     autopilotKindSingleProviderRisk,
+					Severity: sev,
+					Status:   autopilotStatusPending,
+					Title:    title,
+					Summary:  nextHint, AccountID: choice.LinkedAccountID, ChannelID: choice.ChannelID, UpstreamKeyID: choice.UpstreamKeyID,
 					DeepLink:          deepLink,
 					GroupID:           row.GroupID,
 					GroupName:         row.GroupName,
@@ -1664,40 +1746,60 @@ func runRealCostSurgeBreaker(
 	ctx context.Context,
 	d *Deps,
 	subDB *sql.DB,
+	w sub2api.Writer,
+	policy OHLaoAutopilotPolicy,
+	canWrite bool,
+) (trippedCount int, pendingCount int) {
+	return runRealCostSurgeBreakerWithPrefetch(ctx, d, subDB, w, policy, canWrite, nil, nil)
+}
+
+func runRealCostSurgeBreakerWithPrefetch(
+	ctx context.Context,
+	d *Deps,
+	subDB *sql.DB,
 	_ sub2api.Writer,
 	policy OHLaoAutopilotPolicy,
 	_ bool,
+	prefetchedSnap *ohlaoRealModelPricingSnapshot,
+	prefetchedItems []ohlaoRateMonitorItem,
 ) (trippedCount int, pendingCount int) {
 	if d == nil || d.DB == nil || d.Channels == nil || subDB == nil {
 		return 0, 0
 	}
 	defaultQuotaCNY, localQuotaCNY, officialUSDCNY := ohlaoQuotaExchangeRates()
-	rates := ohlaoRealPricingExchangeRates{
-		DefaultQuotaCNYRate: defaultQuotaCNY,
-		LocalQuotaCNYRate:   localQuotaCNY,
-		OfficialUSDCNYRate:  officialUSDCNY,
-	}
-	snap, err := buildOHLaoRealModelPricingSnapshot(ctx, d, nil, rates, false)
-	if err != nil || !snap.Sub2APIConnected {
-		return 0, 0
+	var snap ohlaoRealModelPricingSnapshot
+	if prefetchedSnap != nil {
+		snap = *prefetchedSnap
+	} else {
+		rates := ohlaoRealPricingExchangeRates{
+			DefaultQuotaCNYRate: defaultQuotaCNY,
+			LocalQuotaCNYRate:   localQuotaCNY,
+			OfficialUSDCNYRate:  officialUSDCNY,
+		}
+		loaded, err := buildOHLaoRealModelPricingSnapshot(ctx, d, nil, rates, false)
+		if err != nil || !loaded.Sub2APIConnected {
+			return 0, 0
+		}
+		snap = loaded
 	}
 
-	// Re-resolve current credentials and actual memberships. Cached snapshot ID
-	// unions cannot establish an account-group relation or survive a key rotation.
-	accounts, err := loadOHLaoAccountKeyBaselines(ctx, subDB)
-	if err != nil {
-		return 0, 0
+	items := prefetchedItems
+	if items == nil {
+		accounts, err := loadOHLaoAccountKeyBaselines(ctx, subDB)
+		if err != nil {
+			return 0, 0
+		}
+		exempt, err := loadOHLaoRateGuardExemptAccountIDs(ctx, d.DB)
+		if err != nil {
+			return 0, 0
+		}
+		markOHLaoRateGuardExemptions(accounts, exempt)
+		channels, err := d.Channels.ForInstance("main").ListMonitorEnabled()
+		if err != nil {
+			return 0, 0
+		}
+		items, _ = buildOHLaoRateMonitorItems(ctx, d, channels, accounts, nil)
 	}
-	exempt, err := loadOHLaoRateGuardExemptAccountIDs(ctx, d.DB)
-	if err != nil {
-		return 0, 0
-	}
-	markOHLaoRateGuardExemptions(accounts, exempt)
-	channels, err := d.Channels.ListMonitorEnabled()
-	if err != nil {
-		return 0, 0
-	}
-	items, _ := buildOHLaoRateMonitorItems(ctx, d, channels, accounts, nil)
 	keySnapMap := map[string][]storage.OHLaoUpstreamKeySnapshot{}
 	for _, item := range items {
 		if !item.Matched || !item.ChannelMonitorEnabled || item.RateGuardExempt || !item.Schedulable || item.AccountStatus != "active" {
@@ -1835,6 +1937,8 @@ func BuildOHLaoRateImpactEnricher(d *Deps) notify.RateImpactEnricher {
 			HasActive   bool
 		}
 		groupsByID := map[int64]gInfo{}
+		prices := map[int64]supplyPricing{}
+		margins := map[int64]float64{}
 		groupsByPlatform := map[string][]gInfo{}
 		if subDB, err := openSub2DB(ctx); err == nil {
 			if rows, qErr := subDB.QueryContext(ctx, `
@@ -1862,6 +1966,7 @@ func BuildOHLaoRateImpactEnricher(d *Deps) notify.RateImpactEnricher {
 					}
 				}
 				rows.Close()
+				prices, margins = loadSupplyPriceBook(ctx, d.DB, subDB, policy)
 			}
 		}
 
@@ -1943,46 +2048,61 @@ func BuildOHLaoRateImpactEnricher(d *Deps) notify.RateImpactEnricher {
 			if rc.NewRatio > 0 && (event == storage.EventRateAdded || event == storage.EventRateStructureChanged || rc.NewRatio < rc.OldRatio) {
 				plat := strings.ToLower(inferPlatformFromUpstreamGroup(rc.GroupName, ""))
 				upTags := inferCapabilityTags(rc.GroupName, "")
+				isNewGroup := event == storage.EventRateAdded
+				var reusableKeyCount int64
+				if d.DB != nil {
+					_ = d.DB.WithContext(ctx).Model(&storage.OHLaoUpstreamKeySnapshot{}).
+						Where("channel_id = ? AND lower(trim(upstream_group)) = ? AND upstream_status = 1 AND missing_streak = 0 AND (unlimited_quota = ? OR remain_quota > 0)", ch.ID, gKey, true).
+						Count(&reusableKeyCount).Error
+				}
+				hasReusableKey := reusableKeyCount > 0
 				for _, gm := range groupsByPlatform[plat] {
 					if !capabilityTagsCompatible(inferCapabilityTags(gm.Name, gm.Description), upTags) {
 						continue
 					}
-					netSell := gm.SellRate * (1 - policy.SellerDiscountFactorPct/100.0)
-					if netSell <= 0 {
+					price, ok := prices[gm.ID]
+					if !ok || !price.admit(effNew, math.Max(margins[gm.ID], policy.ArbitrageMinSavingsPct)) {
 						continue
 					}
-					marginPct := ((netSell - effNew) / netSell) * 100
-					if marginPct >= policy.ArbitrageMinSavingsPct {
-						assessment.Arbitrage = true
-						if assessment.Severity == "" {
-							assessment.Severity = notify.SeverityP1
-						}
-						assessment.SummaryLines = append(assessment.SummaryLines,
-							fmt.Sprintf("套利机会：%s 折后 %.4fx，对接 [%s](%.4fx) 预计净毛利 %.1f%%", rc.GroupName, effNew, gm.Name, gm.SellRate, marginPct))
-						assessment.ActionHint = "可在 OPS 变动待办箱一键建 Key 并同步模型上线"
-						payloadBytes, _ := json.Marshal(map[string]any{
-							"op":              "arbitrage_review",
-							"channel_id":      ch.ID,
-							"upstream_group":  rc.GroupName,
-							"effective_ratio": effNew,
-							"target_group_id": gm.ID,
-						})
-						_, _ = upsertAutopilotAction(ctx, d.DB, &storage.OHLaoAutopilotAction{
-							DedupKey:          fmt.Sprintf("arbitrage:%d:%s:%d", ch.ID, gKey, gm.ID),
-							Kind:              autopilotKindArbitrage,
-							Severity:          notify.SeverityP1,
-							Status:            autopilotStatusPending,
-							Title:             fmt.Sprintf("低价套利机会：%s·%s (折后 %.4fx)", ch.Name, rc.GroupName, effNew),
-							Summary:           fmt.Sprintf("适配我方 [%s]（售价 %.4fx），预计净毛利 %.1f%%，可前往密钥管理一键建号同步上线。", gm.Name, gm.SellRate, marginPct),
-							DeepLink:          fmt.Sprintf("/channels/keys?channel_id=%d", ch.ID),
-							ChannelID:         ch.ID,
-							ChannelName:       ch.Name,
-							GroupID:           gm.ID,
-							GroupName:         gm.Name,
-							ActionPayloadJSON: string(payloadBytes),
-						})
-						break
+					marginPct := supplyMargin(price.conservativeNet, effNew)
+					assessment.Arbitrage = true
+					if assessment.Severity == "" {
+						assessment.Severity = notify.SeverityP1
 					}
+					reusableHint := ""
+					if hasReusableKey {
+						reusableHint = " · 已有可用 Key 可核准入冷备"
+					}
+					assessment.SummaryLines = append(assessment.SummaryLines,
+						fmt.Sprintf("套利机会：%s 折后 %.4fx，对接 [%s](%.4fx) 预计净毛利 %.1f%%%s", rc.GroupName, effNew, gm.Name, price.ConservativeRate, marginPct, reusableHint))
+					assessment.ActionHint = "请点击待办直达「准入与货源」核对模型并确认入冷备"
+					payloadBytes, _ := json.Marshal(map[string]any{
+						"op":              "arbitrage_review",
+						"channel_id":      ch.ID,
+						"upstream_group":  rc.GroupName,
+						"effective_ratio": effNew,
+						"target_group_id": gm.ID,
+						"is_new_group":    isNewGroup,
+						"reusable_key":    hasReusableKey,
+					})
+					titlePrefix := "低价套利机会"
+					if isNewGroup {
+						titlePrefix = "发现新增低价分组"
+					}
+					_, _ = upsertAutopilotAction(ctx, d.DB, &storage.OHLaoAutopilotAction{
+						DedupKey:          fmt.Sprintf("arbitrage:%d:%s:%d", ch.ID, gKey, gm.ID),
+						Kind:              autopilotKindArbitrage,
+						Severity:          notify.SeverityP1,
+						Status:            autopilotStatusPending,
+						Title:             fmt.Sprintf("%s：%s·%s (折后 %.4fx)", titlePrefix, ch.Name, rc.GroupName, effNew),
+						Summary:           fmt.Sprintf("适配我方 [%s]（售价 %.4fx），预计净毛利 %.1f%%%s，请核对货源与备用账号。", gm.Name, price.ConservativeRate, marginPct, reusableHint),
+						DeepLink:          fmt.Sprintf("/autopilot?tab=matrix&group_id=%d&supply_open=1&supply_q=%s", gm.ID, url.QueryEscape(rc.GroupName)),
+						ChannelID:         ch.ID,
+						ChannelName:       ch.Name,
+						GroupID:           gm.ID,
+						GroupName:         gm.Name,
+						ActionPayloadJSON: string(payloadBytes),
+					})
 				}
 			}
 		}
@@ -2210,6 +2330,8 @@ func ohlaoSaveGroupSupplyContract(c *gin.Context, d *Deps) {
 		GroupName           string   `json:"group_name"`
 		Platform            string   `json:"platform"`
 		CapabilityTags      []string `json:"capability_tags"`
+		PriceMode           *string  `json:"price_mode"`
+		ManualSellRate      *float64 `json:"manual_sell_rate"`
 		RequiredModels      []string `json:"required_models"`
 		MinAvailable        int      `json:"min_available"`
 		MinUniqueProviders  int      `json:"min_unique_providers"`
@@ -2228,7 +2350,26 @@ func ohlaoSaveGroupSupplyContract(c *gin.Context, d *Deps) {
 		return
 	}
 	var existing storage.OHLaoGroupSupplyContract
-	hasExisting := d.DB.WithContext(c.Request.Context()).First(&existing, gid).Error == nil
+	loadErr := d.DB.WithContext(c.Request.Context()).First(&existing, gid).Error
+	if loadErr != nil && !errors.Is(loadErr, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusInternalServerError, loadErr)
+		return
+	}
+	hasExisting := loadErr == nil
+	mode, manual := existing.PriceMode, existing.ManualSellRate
+	if mode == "" {
+		mode = "minimum"
+	}
+	if in.PriceMode != nil {
+		mode = *in.PriceMode
+	}
+	if in.ManualSellRate != nil {
+		manual = *in.ManualSellRate
+	}
+	if (mode != "minimum" && mode != "default" && mode != "manual") || manual < 0 || (mode == "manual" && manual <= 0) {
+		fail(c, http.StatusBadRequest, errors.New("售价策略无效或缺少正数保底售价"))
+		return
+	}
 
 	groupName := strings.TrimSpace(in.GroupName)
 	if groupName == "" && hasExisting {
@@ -2297,11 +2438,11 @@ func ohlaoSaveGroupSupplyContract(c *gin.Context, d *Deps) {
 	}
 	now := time.Now()
 	rec := storage.OHLaoGroupSupplyContract{
-		GroupID:             gid,
-		GroupName:           groupName,
-		Platform:            platform,
-		CapabilityTagsJSON:  tagsJSON,
-		RequiredModelsJSON:  modelsJSON,
+		GroupID:            gid,
+		GroupName:          groupName,
+		Platform:           platform,
+		CapabilityTagsJSON: tagsJSON,
+		RequiredModelsJSON: modelsJSON, PriceMode: mode, ManualSellRate: manual,
 		MinAvailable:        minAvailable,
 		MinUniqueProviders:  minUniqueProviders,
 		MinNetMarginPct:     minNetMarginPct,
@@ -2314,7 +2455,7 @@ func ohlaoSaveGroupSupplyContract(c *gin.Context, d *Deps) {
 	if err := d.DB.WithContext(c.Request.Context()).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "group_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{
-			"group_name", "platform", "capability_tags_json", "required_models_json",
+			"group_name", "platform", "capability_tags_json", "required_models_json", "price_mode", "manual_sell_rate",
 			"min_available", "min_unique_providers", "min_net_margin_pct",
 			"hourly_loss_cap_usd", "standby_auto_promote", "priority_order_locked", "operator_locked_until", "updated_at",
 		}),
@@ -2492,22 +2633,7 @@ func ohlaoApplyAutopilotAction(c *gin.Context, d *Deps) {
 			fail(c, http.StatusBadGateway, err)
 			return
 		}
-		matrix, err := buildOHLaoGroupEconomicsMatrix(ctx, d.DB, db, loadOHLaoAutopilotPolicy(ctx, d.DB))
-		if err != nil {
-			fail(c, http.StatusBadGateway, err)
-			return
-		}
-		eligible := false
-		for _, row := range matrix {
-			if row.GroupID == act.GroupID {
-				for _, candidate := range row.StandbyCandidates {
-					if candidate.LinkedAccountID == act.AccountID {
-						eligible = true
-					}
-				}
-			}
-		}
-		if !eligible {
+		if !confirmStandby(ctx, d.DB, db, act.GroupID, act.AccountID, act.ChannelID, act.UpstreamKeyID, false) {
 			fail(c, http.StatusConflict, errors.New("备胎状态、厂商、能力或成本已变化，请重新巡检"))
 			return
 		}

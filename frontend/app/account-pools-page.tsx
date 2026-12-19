@@ -9,8 +9,6 @@ import { Card, CardContent } from "@/components/ui/card"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { KpiMetricCard } from "@/components/ui/kpi-metric-card"
 import { PageHeader } from "@/components/ui/page-header"
-import { InstanceDataNotice } from "@/components/monitor/instance-data-notice"
-import { Sub2APIRequiredNotice } from "@/components/monitor/sub2api-required-notice"
 import { apiFetch } from "@/lib/api"
 import { useAddOwnedSite } from "@/lib/add-owned-site-context"
 import { useOpsWorkspace } from "@/lib/ops-workspace-context"
@@ -27,7 +25,7 @@ import { accountPoolTypeLabel, isAccountPoolSite } from "@/features/pools/shared
 import { AccountPoolPanel } from "@/features/pools/pool-detail-drawer"
 
 export default function AccountPoolsPage() {
-  const { isMainInstance, selectedInstanceID } = useOpsWorkspace()
+  const { isMainInstance } = useOpsWorkspace()
   const capabilities = useSystemCapabilities()
   const sub2Connected = capabilities.data ? capabilities.data.sub2api_connected : true
   const queriesEnabled = isMainInstance && sub2Connected
@@ -75,29 +73,7 @@ export default function AccountPoolsPage() {
   }, [accountPoolSites, kindFilter])
   const healthyPools = accountPoolSites.filter((s) => s.enabled && !s.last_error && (s.last_status == null || s.last_status < 400)).length
   const failedPools = accountPoolSites.filter((s) => s.enabled && (Boolean(s.last_error) || (s.last_status != null && s.last_status >= 400))).length
-  const mainPoolStats = runtime.data?.account_pool
-
-  if (!isMainInstance) {
-    return (
-      <div className="space-y-3">
-        <InstanceDataNotice
-          title="当前副站尚未接入账号池状态接口"
-          detail={`当前选择的实例（${selectedInstanceID}）不会回退展示 Sub2API 主站的账号和号池数据。接入副站采集器后，这里会显示副站自己的状态。`}
-        />
-      </div>
-    )
-  }
-
-  if (capabilities.data && !capabilities.data.sub2api_connected) {
-    return (
-      <div className="space-y-3">
-        <Sub2APIRequiredNotice
-          feature="账号池与节点总览"
-          description="主站号池运行态与联合总账依赖 Sub2API 主站连接。请前往系统设置接入主站，或先通过开源号池入口维护独立节点。"
-        />
-      </div>
-    )
-  }
+  const mainPoolStats = queriesEnabled ? runtime.data?.account_pool : undefined
 
   async function checkOwnedSite(site: OwnedSite) {
     setChecking(site.id)
@@ -140,7 +116,7 @@ export default function AccountPoolsPage() {
       <PageHeader
         icon={<Layers3 className="size-4" />}
         title="账号池与节点总览"
-        description="统一观测主站 Sub2API 账号水位与外部接入开源号池健康态势"
+        description="管理各主站共用的上游号池，按当前主站核对客户扣费"
         actions={
           <Button size="sm" className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs" onClick={openAddPool}>
             <Plus className="size-3.5" />
@@ -155,11 +131,23 @@ export default function AccountPoolsPage() {
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <KpiMetricCard
           className="ops-surface"
-          label="主站 Sub2API 账号池"
+          label={queriesEnabled ? "主站 Sub2API 账号池" : "共享上游号池"}
           icon={<Database className="size-3.5 text-brand" />}
-          value={mainPoolStats ? `${mainPoolStats.schedulable} / ${mainPoolStats.total}` : `${scheduler.data?.items?.length ?? 0}`}
-          hint={mainPoolStats ? `冷却 ${mainPoolStats.cooling} · 异常 ${mainPoolStats.abnormal}` : "可调度账号 / 总数"}
-          progressPercent={mainPoolStats && mainPoolStats.total > 0 ? (mainPoolStats.schedulable / mainPoolStats.total) * 100 : null}
+          value={
+            queriesEnabled
+              ? mainPoolStats
+                ? `${mainPoolStats.schedulable} / ${mainPoolStats.total}`
+                : `${scheduler.data?.items?.length ?? 0}`
+              : `${accountPoolSites.length} 个`
+          }
+          hint={
+            queriesEnabled
+              ? mainPoolStats
+                ? `冷却 ${mainPoolStats.cooling} · 异常 ${mainPoolStats.abnormal}`
+                : "可调度账号 / 总数"
+              : "NewAPI、Sub2API 及其他号池"
+          }
+          progressPercent={queriesEnabled && mainPoolStats && mainPoolStats.total > 0 ? (mainPoolStats.schedulable / mainPoolStats.total) * 100 : null}
         />
         <KpiMetricCard
           className="ops-surface"
@@ -171,6 +159,9 @@ export default function AccountPoolsPage() {
             </>
           }
           hint={`已接入 ${kindBuckets.length} 类号池协议`}
+          active={kindFilter === "all"}
+          title="点击重置筛选查看全部外部号池"
+          onClick={() => setKindFilter("all")}
         />
         <KpiMetricCard
           className="ops-surface"

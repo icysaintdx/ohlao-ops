@@ -25,6 +25,7 @@ const AutoPricingPage = lazy(() => import('@/app/auto-pricing-page'))
 const ChannelsPage = lazy(() => import('@/app/channels-page'))
 const ChannelKeysPage = lazy(() => import('@/app/channel-keys-page'))
 const KeyHubPage = lazy(() => import('@/app/key-hub-page'))
+const OverviewPage = lazy(() => import('@/app/overview-page'))
 const AnalysisPage = lazy(() => import('@/app/analysis-page'))
 const LedgerHistoryPage = lazy(() => import('@/app/ledger-history-page'))
 const GroupStatusPage = lazy(() => import('@/app/group-status-page'))
@@ -88,6 +89,7 @@ createRoot(document.getElementById('root')!).render(
                           <Route path="pools" element={lazyPage(AccountPoolsPage)} />
                           <Route path="status" element={lazyPage(GroupStatusPage)} />
                           <Route path="proxy-pools" element={<Navigate to="/settings?tab=proxy-pools" replace />} />
+                          <Route path="overview" element={lazyPage(OverviewPage)} />
                           <Route path="analysis" element={lazyPage(AnalysisPage)} />
                           <Route path="analysis/channels" element={lazyPage(AnalysisChannelsPage)} />
                           <Route path="ledger" element={lazyPage(LedgerHistoryPage)} />
@@ -100,6 +102,7 @@ createRoot(document.getElementById('root')!).render(
                           <Route path="captcha" element={<Navigate to="/settings?tab=captcha" replace />} />
                           <Route path="notifications" element={<Navigate to="/settings?tab=notifications&scope=routes" replace />} />
                           <Route path="settings" element={lazyPage(SettingsPage)} />
+                          <Route path="*" element={<Navigate to="/" replace />} />
                         </Route>
                       </Routes>
                     </WorkspaceErrorBoundary>

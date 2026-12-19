@@ -23,6 +23,7 @@ export interface SystemAuthConfig {
 
 export interface AppConfig {
   title: string
+  showInstanceOverview?: boolean
   notificationPrefix: string
   repoURL?: string
   latestReleaseURL?: string
@@ -280,6 +281,16 @@ export interface SystemBackupCreateResult {
   status: SystemBackupStatus
 }
 
+export interface SelfUpdateStatus {
+  request_id?: string
+  state: "idle" | "queued" | "pulling" | "deploying" | "succeeded" | "failed" | string
+  target_tag?: string
+  from_version?: string
+  message?: string
+  requested_at?: string
+  updated_at?: string
+}
+
 export interface AppVersion {
   name: string
   title: string
@@ -290,6 +301,8 @@ export interface AppVersion {
   repo_url?: string
   release_url?: string
   update_error?: string
+  can_self_update?: boolean
+  update_status?: SelfUpdateStatus | null
 }
 
 export interface ApplyConfigResult {
@@ -512,6 +525,9 @@ export interface ChannelKeyUpstreamGroupItem {
 }
 
 export interface ChannelKeyWorkspaceItem extends ChannelAPIKey {
+  linked_channel_ids?: number[]
+  sales_groups?: string[]
+  standby_ready?: boolean
   key_masked_view: string
   linked_accounts: ChannelKeyLinkedAccount[]
   synced_to_sub2api: boolean
@@ -563,6 +579,7 @@ export interface ChannelKeyProvisionResponse {
 
 export interface SystemCapabilities {
   app_title: string
+  show_instance_overview?: boolean
   version: string
   database_driver: string
   auth_enabled: boolean
@@ -570,6 +587,9 @@ export interface SystemCapabilities {
   sub2api_connected: boolean
   sub2api_error?: string
   sub2api_writer_mode: string
+  newapi_configured?: boolean
+  newapi_primary_site_id?: number
+  newapi_primary_site_name?: string
   redis_hot_state_enabled: boolean
   jobs: Array<{
     name: string

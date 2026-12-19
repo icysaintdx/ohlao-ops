@@ -57,6 +57,7 @@ export const workspaceNavigationGroups: WorkspaceNavGroup[] = [
     label: "核心",
     items: [
       { path: "/", label: "工作台", icon: Gauge },
+      { path: "/overview", label: "综合总览", icon: ChartNoAxesCombined },
       { path: "/autopilot", label: "智能调控", icon: Sparkles },
     ],
   },
@@ -87,12 +88,9 @@ export const workspaceNavigationGroups: WorkspaceNavGroup[] = [
         icon: Server,
         children: [
           { path: "/channels", label: "渠道列表", icon: Server },
-          { path: "/channels/key-hub", label: "全网密钥池", icon: Database },
-          { path: "/channels/keys", label: "单渠道密钥", icon: KeyRound },
-          { path: "/channels/models", label: "模型广场", icon: Boxes },
-          { path: "/channels/pricing", label: "上游倍率核验", icon: Coins },
-          { path: "/rates", label: "倍率守护", icon: ShieldCheck },
-          { path: "/rates/auto-pricing", label: "自动调价", icon: TrendingUp },
+          { path: "/channels/key-hub", label: "密钥管理", icon: KeyRound },
+          { path: "/channels/models", label: "上游模型广场", icon: Boxes },
+          { path: "/rates", label: "倍率与调价", icon: ShieldCheck },
         ],
       },
     ],
@@ -124,10 +122,19 @@ export const workspaceNavigationGroups: WorkspaceNavGroup[] = [
   },
 ]
 
+const sub2Only = new Set(["/scheduler", "/security", "/rates", "/rates/auto-pricing", "/ledger/subscriptions"])
+
+export function workspaceRouteAvailable(path: string, main: boolean, showOverview = false) {
+  const route = path.toLowerCase().replace(/\/+$/, "")
+  if (route === "/overview") return showOverview
+  return main || !sub2Only.has(route)
+}
+
 export const workspaceNavigation: WorkspaceNavItem[] = workspaceNavigationGroups.flatMap((group) => group.items)
 
 const ROUTE_COMMAND_META: Record<string, { subtitle: string; keywords: string }> = {
-  "/": { subtitle: "全局余额、官方状态、智能调控快览与急需处理告警", keywords: "home dashboard workbench 工作台 首页 总览" },
+  "/": { subtitle: "本站余额、官方状态、智能调控快览与急需处理告警", keywords: "home dashboard workbench 工作台 首页 总览" },
+  "/overview": { subtitle: "双主站收入与上游成本，只读", keywords: "综合总览 overview" },
   "/autopilot": {
     subtitle: "无人值守止损护栏、变动待办箱、分组利润容灾矩阵与一键回滚",
     keywords: "autopilot inbox stop loss 智能调控 自动止损 暗涨 熔断 待办 容灾 矩阵 回滚",
@@ -135,7 +142,7 @@ const ROUTE_COMMAND_META: Record<string, { subtitle: string; keywords: string }>
   "/runtime": { subtitle: "运行水位、分组并发与队列健康", keywords: "runtime monitor 实时监控 运行总览 运行态" },
   "/runtime/alerts": { subtitle: "热态账号追踪与最新错误日志", keywords: "runtime alerts errors 异常 热态 错误" },
   "/status": { subtitle: "官方状态对照、分组健康与实时心电图", keywords: "status group monitor 状态监控 分组 渠道监控 心电图 官方状态" },
-  "/pools": { subtitle: "CPA / Codex2API 号池总账与入口维护", keywords: "pools 号池 账号" },
+  "/pools": { subtitle: "共享上游号池、主站核账关联与入口维护", keywords: "pools 号池 账号" },
   "/scheduler": { subtitle: "自适应调度策略与事件流", keywords: "scheduler adaptive 动态调度 策略" },
   "/security": { subtitle: "实时威胁雷达、DDoS/爆破/资金风控与新手白话百科", keywords: "security ddos brute force 安全防护 爆破 恶意注册 支付 资金" },
   "/channels": { subtitle: "上游账号配置、折扣率与连接同步", keywords: "channels 渠道 折扣 渠道列表" },
@@ -146,6 +153,10 @@ const ROUTE_COMMAND_META: Record<string, { subtitle: string; keywords: string }>
   "/channels/keys": {
     subtitle: "单渠道密钥管理、分组绑定与批量同步至 Sub2API",
     keywords: "channels keys api key 密钥管理 单渠道密钥 上游密钥 分组 同步",
+  },
+  "/channels/models": {
+    subtitle: "跨渠道模型聚合比价、价格异动颜色追踪与全网密钥池/Sub2API 接入联动",
+    keywords: "models plaza upstream 上游模型广场 模型广场 聚合 比价 涨价 降价 新增 下架 变更 联动",
   },
   "/channels/pricing": { subtitle: "按上游分组聚合核验实扣偏差与毛利", keywords: "pricing model rmb cny 上游倍率核验 1刀 汇率 异常 渠道管理" },
   "/rates": { subtitle: "上下游倍率对照、倒挂告警与守卫暂停", keywords: "rates guard 倍率守护 倒挂 渠道管理" },
@@ -159,6 +170,33 @@ const ROUTE_COMMAND_META: Record<string, { subtitle: string; keywords: string }>
 }
 
 const AUXILIARY_ROUTE_COMMANDS: WorkspaceRouteMeta[] = [
+  {
+    path: "/channels/keys",
+    title: "单渠道密钥",
+    subtitle: ROUTE_COMMAND_META["/channels/keys"].subtitle,
+    keywords: ROUTE_COMMAND_META["/channels/keys"].keywords,
+    icon: KeyRound,
+    group: "渠道与倍率",
+    section: "/channels",
+  },
+  {
+    path: "/channels/pricing",
+    title: "上游倍率核验",
+    subtitle: ROUTE_COMMAND_META["/channels/pricing"].subtitle,
+    keywords: ROUTE_COMMAND_META["/channels/pricing"].keywords,
+    icon: Coins,
+    group: "渠道与倍率",
+    section: "/channels",
+  },
+  {
+    path: "/rates/auto-pricing",
+    title: "自动调价",
+    subtitle: ROUTE_COMMAND_META["/rates/auto-pricing"].subtitle,
+    keywords: ROUTE_COMMAND_META["/rates/auto-pricing"].keywords,
+    icon: TrendingUp,
+    group: "渠道与倍率",
+    section: "/channels",
+  },
   {
     path: "/proxy-pools",
     title: "代理池管理",
@@ -262,6 +300,7 @@ export function workspaceTitle(pathname: string, search = "") {
     "/analysis/channels": "经营分析 · 渠道毛利排行",
     "/channels/key-hub": "渠道管理 · 全网密钥池",
     "/channels/keys": "渠道管理 · 单渠道密钥",
+    "/channels/models": "渠道管理 · 上游模型广场",
     "/channels/pricing": "渠道管理 · 上游倍率核验",
     "/rates": "渠道管理 · 倍率守护",
     "/rates/pricing": "渠道管理 · 上游倍率核验",
@@ -275,6 +314,23 @@ export function workspaceTitle(pathname: string, search = "") {
   return workspaceNavigation.find((item) => item.path === section)?.label ?? "工作台"
 }
 
+/** 将合并到同一侧边栏入口的视图子路由映射回侧边栏对应的父级子菜单 path，保证导航激活态不丢。 */
+export function workspaceSidebarSubPath(pathname: string): string {
+  switch (pathname) {
+    case "/ledger/today":
+      return "/analysis"
+    case "/channels/keys":
+      return "/channels/key-hub"
+    case "/channels/pricing":
+    case "/rates/pricing":
+      return "/channels/models"
+    case "/rates/auto-pricing":
+      return "/rates"
+    default:
+      return pathname
+  }
+}
+
 export function workspaceBreadcrumb(
   pathname: string,
   search = "",
@@ -285,6 +341,12 @@ export function workspaceBreadcrumb(
       : pathname === "/rates/pricing"
         ? "/channels/pricing"
         : pathname
+  const sidebarSubPath = workspaceSidebarSubPath(normalizedPath)
+  const mergedSubLabels: Record<string, string> = {
+    "/channels/keys": "密钥管理 · 单渠道密钥",
+    "/channels/pricing": "上游模型广场 · 实扣核验",
+    "/rates/auto-pricing": "倍率与调价 · 自动调价",
+  }
   if (workspaceSection(pathname, search) === "/settings") {
     const title = workspaceTitle(pathname, search)
     return {
@@ -296,11 +358,11 @@ export function workspaceBreadcrumb(
   for (const group of workspaceNavigationGroups) {
     for (const item of group.items) {
       if (item.path === section) {
-        const subItem = item.children?.find((sub) => sub.path === normalizedPath)
+        const subItem = item.children?.find((sub) => sub.path === normalizedPath || sub.path === sidebarSubPath)
         return {
           group: group.label,
           page: item.label,
-          sub: subItem ? subItem.label : undefined,
+          sub: mergedSubLabels[normalizedPath] ?? (subItem ? subItem.label : undefined),
           parentPath: subItem && item.path !== normalizedPath ? item.path : undefined,
         }
       }

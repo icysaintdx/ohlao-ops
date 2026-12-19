@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/go-resty/resty/v2"
@@ -30,6 +32,7 @@ type balanceResp struct {
 	ErrorCode        string   `json:"errorCode"`
 	ErrorDescription string   `json:"errorDescription"`
 	Balance          *float64 `json:"balance"`
+	Currency         string   `json:"currency"`
 }
 
 func FetchBalance(ctx context.Context, cfg *storage.CaptchaConfig, apiKey string) (*BalanceResult, error) {
@@ -47,10 +50,10 @@ func FetchBalanceWithProxy(ctx context.Context, cfg *storage.CaptchaConfig, apiK
 	if err != nil {
 		return nil, err
 	}
-	client := resty.New().SetTimeout(30 * time.Second)
-	if proxyURL != "" {
-		client.SetProxy(proxyURL)
-	}
+	client := resty.NewWithClient(&http.Client{
+		Timeout:   30 * time.Second,
+		Transport: connector.PooledProxyTransport(proxyURL),
+	})
 	resp, err := client.R().
 		SetContext(ctx).
 		SetHeader("Content-Type", "application/json").
@@ -73,7 +76,8 @@ func FetchBalanceWithProxy(ctx context.Context, cfg *storage.CaptchaConfig, apiK
 	if r.Balance == nil {
 		return nil, fmt.Errorf("%s getBalance: missing balance", cfg.Type)
 	}
-	return &BalanceResult{Balance: *r.Balance, Unit: unit}, nil
+	effectiveUnit := storage.NormalizeCaptchaCurrency(r.Currency, cfg.Type, storage.NormalizeCaptchaCurrency(cfg.Currency, cfg.Type, unit))
+	return &BalanceResult{Balance: *r.Balance, Unit: effectiveUnit}, nil
 }
 
 func RefreshBalanceWithProxy(ctx context.Context, repo *storage.Captchas, cipher *crypto.Cipher, cfg *storage.CaptchaConfig, proxyCfg config.ProxyConfig) (*storage.CaptchaConfig, error) {
@@ -133,18 +137,19 @@ func RefreshAllBalancesWithProxy(ctx context.Context, repo *storage.Captchas, ci
 }
 
 func balanceEndpoint(cfg *storage.CaptchaConfig) (string, string, error) {
+	unit := storage.NormalizeCaptchaCurrency(cfg.Currency, cfg.Type, cfg.BalanceUnit)
 	if cfg.Endpoint != "" {
-		return cfg.Endpoint, balanceUnit(cfg.Type), nil
+		return cfg.Endpoint, unit, nil
 	}
 	switch cfg.Type {
 	case storage.CaptchaCapSolver:
-		return "https://api.capsolver.com", "usd", nil
+		return "https://api.capsolver.com", unit, nil
 	case storage.CaptchaTwoCaptcha:
-		return "https://api.2captcha.com", "usd", nil
+		return "https://api.2captcha.com", unit, nil
 	case storage.CaptchaAntiCaptcha:
-		return "https://api.anti-captcha.com", "usd", nil
+		return "https://api.anti-captcha.com", unit, nil
 	case storage.CaptchaYesCaptcha:
-		return "https://api.yescaptcha.com", "points", nil
+		return "https://api.yescaptcha.com", unit, nil
 	default:
 		return "", "", fmt.Errorf("unknown captcha provider: %s", cfg.Type)
 	}

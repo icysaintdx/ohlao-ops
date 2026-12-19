@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
-import { Link, useLocation } from "react-router-dom"
+import { Link, useLocation, useNavigate } from "react-router-dom"
 import { Check, ChevronDown, ExternalLink, LogOut, Moon, MoreHorizontal, Palette, Pencil, Plus, RefreshCw, Search, Settings, Sun } from "lucide-react"
 import { useTheme } from "next-themes"
 import { openCommandPalette } from "@/components/command-palette"
@@ -43,10 +43,10 @@ import { useAddOwnedSite } from "@/lib/add-owned-site-context"
 import { useOpsWorkspace } from "@/lib/ops-workspace-context"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { useManualRefresh } from "@/lib/use-manual-refresh"
-import { useAppVersion, useChannels, useMainInstanceConfig, useOwnedSites, useSystemCapabilities, useSystemConfig } from "@/lib/queries"
-import type { Channel, ChannelType, OwnedSite } from "@/lib/api-types"
+import { useAppVersion, useChannels, useMainInstanceConfig, useOwnedSites, useSystemCapabilities } from "@/lib/queries"
+import type { ChannelType, OwnedSite } from "@/lib/api-types"
 import { channelTypeLabel, relativeTime } from "@/lib/format"
-import { channelBelongsToSite, isPlatformSite } from "@/features/operations/shared"
+import { workspaceInstances } from "@/lib/instance-scope"
 import { toast } from "sonner"
 
 const LazyAppearancePickerPanel = lazy(() => import("@/components/monitor/appearance-picker-panel"))
@@ -60,8 +60,8 @@ interface HeaderInstance {
   id: string
   name: string
   type: HeaderInstanceType
-  channelCount: number
   enabled?: boolean
+  connected?: boolean
   lastError?: string
   site?: OwnedSite
 }
@@ -84,14 +84,14 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
   const { resolvedTheme, setTheme } = useTheme()
   const isDarkTheme = resolvedTheme === "dark"
   const location = useLocation()
+  const navigate = useNavigate()
   const { username, authDisabled, logout } = useAuth()
   const { openAddSite, openAddPool, openEditSite } = useAddOwnedSite()
   const { selectedInstanceID, selectInstance: setSelectedInstanceID } = useOpsWorkspace()
   const refresh = useTriggerRefresh()
   const channels = useChannels()
   const ownedSites = useOwnedSites()
-  const systemConfig = useSystemConfig()
-  const mainInstanceConfig = useMainInstanceConfig()
+  const mainInstanceConfig = useMainInstanceConfig(selectedInstanceID === "main" || selectedInstanceID === "unconfigured")
   const appVersion = useAppVersion()
   const capabilities = useSystemCapabilities()
   const [appearanceOpen, setAppearanceOpen] = useState(false)
@@ -106,13 +106,16 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
   const [savingMainInstance, setSavingMainInstance] = useState(false)
   const [mainInstanceDialogOpen, setMainInstanceDialogOpen] = useState(false)
 
-  const appTitle = appVersion.data?.title?.trim() || "OHLao Ops"
+  const appTitle = appVersion.data?.title?.trim() || "OPS"
   const latestVersion = appVersion.data?.latest_version?.trim()
   const updateAvailable = Boolean(appVersion.data?.update_available && latestVersion)
   const updateURL = safeExternalURL(appVersion.data?.release_url) || safeExternalURL(appVersion.data?.repo_url)
   const repoURL = safeExternalURL(appVersion.data?.repo_url) || "https://github.com/margetrp-hub/ohlao-ops"
   const sub2apiConnected = capabilities.data?.sub2api_connected ?? false
-  const multiInstanceEnabled = Boolean(systemConfig.data?.config?.upstream?.multiInstanceMonitoringEnabled)
+  const { sub2, newapi } = workspaceInstances(ownedSites.data ?? [], capabilities.data)
+  const current = newapi.find(site => `site:${site.id}` === selectedInstanceID)
+  const connected = current ? !current.last_error && Boolean(current.collector_secret_configured || current.last_checked_at) : sub2apiConnected
+  const statusText = current ? (current.last_error ? "NewAPI 异常" : "NewAPI 已配置") : sub2apiConnected ? "Sub2API 已连接" : "Sub2API 未连接"
 
   function handleAppearanceOpenChange(nextOpen: boolean) {
     if (nextOpen) {
@@ -147,14 +150,8 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
     return best
   }, [channels.data])
 
-  const instances = useMemo(
-    () => buildHeaderInstances(ownedSites.data ?? [], channels.data ?? [], multiInstanceEnabled, mainInstanceName),
-    [ownedSites.data, channels.data, multiInstanceEnabled, mainInstanceName],
-  )
-  const selectedInstance = useMemo(
-    () => instances.find((item) => item.id === selectedInstanceID) ?? instances[0],
-    [instances, selectedInstanceID],
-  )
+  const instances = buildHeaderInstances(newapi, sub2, mainInstanceName, sub2apiConnected)
+  const selectedInstance = instances.find(item => item.id === selectedInstanceID) ?? instances[0]
 
   const { refreshing: syncing, triggerRefresh: handleRefresh } = useManualRefresh({
     onRefresh: async () => {
@@ -168,6 +165,8 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
 
   function selectInstance(id: string) {
     setSelectedInstanceID(id)
+    if (/^\/overview\/*$/i.test(location.pathname)) navigate("/", { replace: true })
+    else if (id !== selectedInstanceID && (location.search || location.hash)) navigate(location.pathname, { replace: true })
   }
 
   function editCurrentInstance() {
@@ -176,7 +175,7 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
       openEditSite(selectedInstance.site)
       return
     }
-    setMainInstanceNameDraft(selectedInstance.name)
+    setMainInstanceNameDraft(mainInstanceName)
     setMainInstanceURLDraft(mainInstanceConfig.data?.api_base_url ?? "")
     setMainInstanceAdminKeyDraft("")
     setMainInstanceDatabaseHostDraft(mainInstanceConfig.data?.database_host ?? "")
@@ -248,6 +247,15 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
                 新版本 {latestVersion}
               </a>
             ) : <span>新版本 {latestVersion}</span>}
+            {appVersion.data?.can_self_update ? (
+              <button
+                type="button"
+                onClick={() => navigate("/settings?tab=system&scope=basic")}
+                className="rounded-full bg-success/20 px-1.5 py-0.5 text-[0.7rem] font-medium text-success transition-colors hover:bg-success/30"
+              >
+                去更新
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -272,7 +280,7 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
                       <span className={cn("size-1.5 shrink-0 rounded-full", instanceDotClass(selectedInstance))} />
                       <span className="min-w-0 truncate text-xs font-medium">{selectedInstance.name}</span>
                       <span className="hidden shrink-0 text-[0.75rem] text-muted-foreground xl:inline">{instanceTypeLabel(selectedInstance.type)}</span>
-                      <span className="shrink-0 font-mono text-[0.75rem] text-muted-foreground sm:hidden md:inline">{channels.data ? selectedInstance.channelCount : "—"}</span>
+                      <span className="shrink-0 font-mono text-[0.75rem] text-muted-foreground sm:hidden md:inline">{channels.data ? channels.data.length : "—"}</span>
                     </>
                   ) : <span className="text-xs text-muted-foreground">实例</span>}
                 </span>
@@ -292,7 +300,7 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
                     <span className="block truncate text-sm font-medium">{item.name}</span>
                     <span className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
                       <span>{instanceTypeLabel(item.type)}</span>
-                      <span>{item.channelCount} 个连接器</span>
+                      {item.id === selectedInstanceID && channels.data && <span>{channels.data.length} 个本站上游</span>}
                       <span>{instanceStatusText(item)}</span>
                     </span>
                   </span>
@@ -355,22 +363,22 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
           <TooltipTrigger asChild>
             <div
               className="hidden h-8 items-center gap-1.5 rounded-[var(--ui-radius)] border border-border/60 bg-background/55 px-2.5 text-[0.75rem] text-muted-foreground xl:inline-flex"
-              aria-label={sub2apiConnected ? "Sub2API 已连接" : "Sub2API 未连接"}
+              aria-label={statusText}
             >
               <span
                 className={cn(
                   "size-2 shrink-0 rounded-full",
-                  sub2apiConnected ? "bg-success ops-status-live" : "bg-muted-foreground/50",
+                  connected ? "bg-success ops-status-live" : "bg-muted-foreground/50",
                 )}
                 aria-hidden="true"
               />
               <span className="whitespace-nowrap">
-                {sub2apiConnected ? "Sub2API 已连接" : "Sub2API 未连接"}
+                {statusText}
               </span>
             </div>
           </TooltipTrigger>
           <TooltipContent side="bottom" className="text-xs">
-            {sub2apiConnected ? "Sub2API 数据库已连接" : "Sub2API 数据库未连接（仅本地运行态）"}
+            {statusText}
           </TooltipContent>
         </Tooltip>
         <Tooltip delayDuration={200}>
@@ -483,7 +491,7 @@ export function MonitorHeader({ scrolled = false }: { scrolled?: boolean } = {})
                 aria-hidden="true"
               />
               <span className="truncate">
-                {sub2apiConnected ? "Sub2API 已连接" : "Sub2API 未连接"}
+                {statusText}
               </span>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
@@ -597,53 +605,15 @@ function readMainInstanceName() {
   return safeStorageGet(MAIN_INSTANCE_NAME_KEY) || DEFAULT_MAIN_INSTANCE_NAME
 }
 
-function buildHeaderInstances(sites: OwnedSite[], channels: Channel[], multiInstanceEnabled: boolean, mainInstanceName: string): HeaderInstance[] {
-  const ownedChannelIDs = new Set<number>()
-  const main = {
-    id: "main",
-    name: mainInstanceName,
-    type: "sub2api" as HeaderInstanceType,
-    channelCount: channels.length,
+function buildHeaderInstances(sites: OwnedSite[], sub2: boolean, mainInstanceName: string, connected: boolean): HeaderInstance[] {
+  const result: HeaderInstance[] = sites.map(site => ({
+    id: `site:${site.id}`, name: site.name, type: "newapi",
+    enabled: site.enabled, lastError: site.last_error, site,
+  }))
+  if (sub2 || result.length === 0) {
+    result.unshift({ id: "main", connected, name: sub2 ? mainInstanceName : "配置 Sub2API", type: "sub2api" })
   }
-  if (!multiInstanceEnabled) {
-    return [main]
-  }
-  const platformSites = sites.filter(isPlatformSite)
-  const owned = platformSites.map((site) => {
-    const matched = channels.filter((channel) => channelBelongsToSite(channel, site))
-    for (const channel of matched) ownedChannelIDs.add(channel.id)
-    return {
-      id: `site:${site.id}`,
-      name: site.name,
-      type: inferInstanceType(site, matched),
-      channelCount: matched.length,
-      enabled: site.enabled,
-      lastError: site.last_error,
-      site,
-    }
-  })
-
-  return [
-    {
-      id: "main",
-      name: mainInstanceName,
-      type: "sub2api",
-      channelCount: channels.filter((channel) => !ownedChannelIDs.has(channel.id)).length,
-    },
-    ...owned,
-  ]
-}
-
-function inferInstanceType(site: OwnedSite, channels: Channel[]): HeaderInstanceType {
-  if (channels.length > 0) {
-    const types = new Set(channels.map((channel) => channel.type))
-    if (types.size === 1) return channels[0].type
-    return "mixed"
-  }
-  const text = `${site.name} ${site.url}`.toLowerCase()
-  if (text.includes("newapi")) return "newapi"
-  if (text.includes("sub2")) return "sub2api"
-  return "mixed"
+  return result
 }
 
 function instanceTypeLabel(type: HeaderInstanceType) {
@@ -652,14 +622,14 @@ function instanceTypeLabel(type: HeaderInstanceType) {
 }
 
 function instanceStatusText(item: HeaderInstance) {
-  if (item.id === "main") return "主实例"
+  if (item.id === "main") return item.connected ? "已连接" : "未连接"
   if (item.enabled === false) return "停用"
   if (item.lastError) return "异常"
   return "正常"
 }
 
 function instanceDotClass(item: HeaderInstance) {
-  if (item.enabled === false) return "bg-warning"
+  if (item.enabled === false || item.connected === false) return "bg-warning"
   if (item.lastError) return "bg-danger"
   return "bg-success"
 }

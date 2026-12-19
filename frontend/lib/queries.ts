@@ -1,6 +1,7 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { RequestInstanceContext } from "@/lib/instance-scope"
+import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { apiFetch, getToken } from "@/lib/api"
 import { collectRateMonitor } from "@/lib/rate-monitor"
 import { useRefreshTick } from "@/lib/refresh-context"
@@ -28,6 +29,7 @@ import type {
   OHLaoAIAdvisorConfig,
   OHLaoAutoPricingOverview,
   OHLaoAutopilotOverview,
+  OHLaoGroupEconomicsRow,
   OHLaoGroupStatusItem,
   OHLaoKeyHubOverview,
   OHLaoOfficialTelemetryOverview,
@@ -35,7 +37,9 @@ import type {
   OHLaoRuntimeSnapshot,
   OHLaoSchedulerSnapshot,
   OwnedPoolAccountLedger,
+  OwnedSiteNewAPIAnalysisResponse,
   OwnedSiteNewAPIInstanceSnapshot,
+  OwnedSiteNewAPIStatusResponse,
   OwnedSite,
   MainInstanceConfig,
   ProxyPool,
@@ -98,7 +102,7 @@ const CACHE_TTL_MS = 800
 const MAX_CACHE_ENTRIES = 32
 
 /**
- * 会话级内存快照缓存：按登录态 + URL 隔离，切页回来 0ms 立即展示上次数据再后台静默刷新，
+ * 会话级内存快照缓存：按登录态 + 主站 + URL 隔离，切页回来 0ms 立即展示上次数据再后台静默刷新，
  * 并且对比序列化签名，数据无变化时跳过 setState 避免整页与图表无意义重渲染。
  */
 interface SnapshotEntry {
@@ -166,7 +170,7 @@ function cacheKey(path: string, tick: number, bump: number) {
   return `${path}#${tick}#${bump}`
 }
 
-function fetchShared<T>(path: string, scope: string, key: string, bypassInflight = false): Promise<T> {
+function fetchShared<T>(path: string, scope: string, key: string, instance: string | null, bypassInflight = false): Promise<T> {
   const now = Date.now()
   pruneCache(now)
 
@@ -180,7 +184,8 @@ function fetchShared<T>(path: string, scope: string, key: string, bypassInflight
     }
   }
 
-  const p = apiFetch<T>(path)
+  const request = instance ? apiFetch<T>(path, { headers: { "X-OPS-Instance": instance } }) : apiFetch<T>(path)
+  const p = request
     .then((d) => {
       cache.set(key, { data: d, expiresAt: Date.now() + CACHE_TTL_MS })
       return d
@@ -210,7 +215,10 @@ export interface UseApiOptions {
 function useApi<T>(path: string | null, watchRefreshOrOptions: boolean | UseApiOptions = true): QueryState<T> {
   const watchRefresh = typeof watchRefreshOrOptions === "boolean" ? watchRefreshOrOptions : (watchRefreshOrOptions.watchRefresh ?? true)
   const staleTimeMs = typeof watchRefreshOrOptions === "boolean" ? 0 : (watchRefreshOrOptions.staleTimeMs ?? 0)
-  const scope = `${getToken() ?? ""}:${path}`
+  const selected = useContext(RequestInstanceContext)
+  const instance = path === "/owned-sites" || path === "/system/capabilities" || path === "/version" ? null : selected
+  if (instance === "pending" || instance === "unavailable") path = null
+  const scope = JSON.stringify([getToken(), instance, path])
   const initialSnapshot = path !== null ? readSnapshot<T>(scope) : null
   const [result, setResult] = useState<{ scope: string; value: T; serialized: string | null } | null>(() =>
     initialSnapshot ? { scope, value: initialSnapshot.data as T, serialized: initialSnapshot.serialized } : null,
@@ -311,7 +319,7 @@ function useApi<T>(path: string | null, watchRefreshOrOptions: boolean | UseApiO
       setFetching(true)
     }
     if (error !== null) setError(null)
-    fetchShared<T>(path, scope, cacheKey(scope, globalTick, bump), isManualTrigger)
+    fetchShared<T>(path, scope, cacheKey(scope, globalTick, bump), instance, isManualTrigger)
       .then((d) => {
         if (cancelled) return
         const nextSerialized = safeSerialize(d)
@@ -345,7 +353,7 @@ function useApi<T>(path: string | null, watchRefreshOrOptions: boolean | UseApiO
     return () => {
       cancelled = true
     }
-  }, [path, scope, bump, globalTick, manualRefreshTick, staleTimeMs])
+  }, [path, scope, instance, bump, globalTick, manualRefreshTick, staleTimeMs])
 
   return {
     data,
@@ -545,8 +553,9 @@ export function useOwnedSites() {
   return useApi<OwnedSite[]>("/owned-sites", { staleTimeMs: 120_000 })
 }
 
-export function useOwnedSiteAccountLedger(siteID: number | null, enabled = true, range?: string, start?: string, end?: string) {
+export function useOwnedSiteAccountLedger(siteID: number | null, enabled = true, range?: string, start?: string, end?: string, instanceID?: string) {
   const q = new URLSearchParams()
+  if (instanceID) q.set("instance_id", instanceID)
   if (range) q.set("range", range)
   if (start) q.set("start", start)
   if (end) q.set("end", end)
@@ -922,6 +931,35 @@ export function useOwnedSiteNewAPIInstanceSnapshot(siteID: number | null, enable
   return useApi<OwnedSiteNewAPIInstanceSnapshot>(siteID != null && enabled ? `/owned-sites/${siteID}/newapi-snapshot` : null)
 }
 
+export function useOwnedSiteNewAPIAnalysis(
+  siteID: number | null,
+  range = "today",
+  start = "",
+  end = "",
+  enabled = true,
+) {
+  const params = new URLSearchParams({ range })
+  if (range === "custom") {
+    if (start) params.set("start", start)
+    if (end) params.set("end", end)
+  }
+  return useApi<OwnedSiteNewAPIAnalysisResponse>(
+    siteID != null && enabled ? `/owned-sites/${siteID}/newapi-analysis?${params.toString()}` : null,
+    { staleTimeMs: 30_000 },
+  )
+}
+
+export function useOwnedSiteNewAPIStatus(
+  siteID: number | null,
+  windowKey = "6h",
+  enabled = true,
+) {
+  const path = siteID != null && enabled ? `/owned-sites/${siteID}/newapi-status?window=${encodeURIComponent(windowKey)}` : null
+  const query = useApi<OwnedSiteNewAPIStatusResponse>(path, { staleTimeMs: 25_000 })
+  const { forceLoading, forceRefetch } = useForceRefetch<OwnedSiteNewAPIStatusResponse>(path, query.setData)
+  return { ...query, fetching: query.fetching || forceLoading, forceRefetch }
+}
+
 export function useOHLaoBusinessExternalCosts(range = "today", start?: string, end?: string, enabled = true) {
   const params = new URLSearchParams()
   params.set("range", range)
@@ -961,7 +999,7 @@ export function useOHLaoCashflowSummary(
   }
 }
 
-export function useOHLaoSecurityOverview(window = "1h", enabled = true) {
+export function useOHLaoSecurityOverview(window = "24h", enabled = true) {
   const path = enabled ? `/ohlao/security/overview?window=${encodeURIComponent(window)}` : null
   const query = useApi<import("@/lib/api-types").SecurityOverviewResponse>(path, { staleTimeMs: 45_000 })
   const { forceLoading, forceRefetch } = useForceRefetch<import("@/lib/api-types").SecurityOverviewResponse>(path, query.setData)
@@ -1001,4 +1039,8 @@ export function useOHLaoRealModelPricing(
     fetching: query.fetching || forceLoading,
     forceRefetch,
   }
+}
+
+export function useNewAPISupply(siteID: number) {
+  return useApi<{ groups: OHLaoGroupEconomicsRow[]; can_write: boolean; reason: string }>(`/owned-sites/${siteID}/newapi/supply/groups`)
 }

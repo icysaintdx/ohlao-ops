@@ -19,6 +19,7 @@ vi.mock("next-themes", () => ({
 
 const mockSetFontSize = vi.fn()
 const mockSetDesign = vi.fn()
+const mockSetPalette = vi.fn()
 const mockApplyAppearanceBundle = vi.fn()
 const mockResetAppearance = vi.fn()
 
@@ -72,7 +73,7 @@ vi.mock("@/components/theme-provider", () => ({
     font: "geist",
     fontSize: 16,
     setDesign: mockSetDesign,
-    setPalette: vi.fn(),
+    setPalette: mockSetPalette,
     setDensity: vi.fn(),
     setFont: vi.fn(),
     setFontSize: mockSetFontSize,
@@ -100,6 +101,8 @@ vi.mock("@/lib/add-owned-site-context", () => ({
 vi.mock("@/lib/ops-workspace-context", () => ({
   useOpsWorkspace: () => ({
     selectedInstanceID: "main",
+    isMainInstance: true,
+    isDual: false,
     selectInstance: vi.fn(),
   }),
 }))
@@ -139,9 +142,9 @@ describe("MonitorHeader top-right migrated actions", () => {
     window.history.replaceState({}, "", "/")
     mockUseAppVersion.mockReturnValue({
       data: {
-        name: "ohlao-ops",
-        title: "OHLao Ops",
-        author: "ohlao",
+        name: "ops",
+        title: "OPS",
+        author: "ops",
         version: "1.2.0",
         repo_url: "https://github.com/margetrp-hub/ohlao-ops",
       },
@@ -154,9 +157,9 @@ describe("MonitorHeader top-right migrated actions", () => {
     window.history.replaceState({}, "", "/")
     mockUseAppVersion.mockReturnValue({
       data: {
-        name: "ohlao-ops",
-        title: "OHLao Ops",
-        author: "ohlao",
+        name: "ops",
+        title: "OPS",
+        author: "ops",
         version: "1.2.0",
         repo_url: "https://github.com/margetrp-hub/ohlao-ops",
       },
@@ -183,7 +186,7 @@ describe("MonitorHeader top-right migrated actions", () => {
       </MemoryRouter>,
     )
 
-    expect(screen.getByText("OHLao Ops")).toBeInTheDocument()
+    expect(screen.getByText("OPS", { selector: "a" })).toBeInTheDocument()
     expect(screen.getByText("Sub2API 未连接")).toBeInTheDocument()
     expect(screen.getByRole("link", { name: "系统设置" })).toHaveAttribute("href", "/settings")
     expect(screen.getByRole("link", { name: "打开 GitHub 项目仓库" })).toHaveAttribute(
@@ -193,8 +196,7 @@ describe("MonitorHeader top-right migrated actions", () => {
     expect(screen.queryByRole("button", { name: "关闭窗口" })).not.toBeInTheDocument()
     expect(screen.getAllByRole("link", { name: "系统设置" })).toHaveLength(1)
     expect(screen.getAllByRole("link", { name: "打开 GitHub 项目仓库" })).toHaveLength(1)
-    expect(screen.queryByText("v1.2.0")).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "v1.2.0 · ohlao" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "v1.2.0" })).toBeInTheDocument()
     expect(screen.getAllByTitle("点击检测更新")).toHaveLength(1)
   })
 
@@ -220,9 +222,10 @@ describe("MonitorHeader top-right migrated actions", () => {
     expect(screen.queryByRole("button", { name: "安全退出桌面端" })).not.toBeInTheDocument()
   })
 
-  it("opens visual theme cards picker on click and updates font size via horizontal slider", async () => {
+  it("opens visual theme cards picker on click and updates font size and palette via compact controls", async () => {
     mockSetFontSize.mockClear()
     mockSetDesign.mockClear()
+    mockSetPalette.mockClear()
     mockUseSystemCapabilities.mockReturnValue({
       data: {
         sub2api_connected: true,
@@ -247,16 +250,18 @@ describe("MonitorHeader top-right migrated actions", () => {
 
     fireEvent.click(trigger)
     expect(trigger).toHaveAttribute("aria-expanded", "true")
-    expect(await screen.findByRole("dialog", { name: "外观设置" })).toBeInTheDocument()
-    const slider = await screen.findByRole("slider", { name: "调整全站字体大小" }, { timeout: 5000 })
-    expect(screen.getAllByText("黑金流光").length).toBeGreaterThanOrEqual(2)
+    const dialog = await screen.findByRole("dialog", { name: "外观设置" })
+    expect(dialog).toBeInTheDocument()
+    const largeFontButton = await screen.findByRole("button", { name: "大号" }, { timeout: 5000 })
+    expect(screen.getByRole("button", { name: "黑金流光" })).toBeInTheDocument()
+    // 深浅模式切换保持在顶栏独立小图标，不在面板内重复渲染
+    expect(dialog.querySelector(".ui-ap-mode-icons")).toBeNull()
 
-    fireEvent.change(slider, { target: { value: "18" } })
+    fireEvent.click(largeFontButton)
     expect(mockSetFontSize).toHaveBeenCalledWith(18)
 
-    fireEvent.click(screen.getByRole("tab", { name: "风格" }))
-    fireEvent.click(screen.getByText("硬朗仪表"))
-    expect(mockSetDesign).toHaveBeenCalledWith("industrial")
+    fireEvent.click(screen.getByRole("button", { name: "冰川青蓝" }))
+    expect(mockSetPalette).toHaveBeenCalledWith("glacier")
   })
 
   it("applies the full curated combination preset while keeping mode toggle outside the panel", async () => {
@@ -279,7 +284,7 @@ describe("MonitorHeader top-right migrated actions", () => {
       </MemoryRouter>,
     )
 
-    expect(document.title).toBe("实时监控 · OHLao Ops")
+    expect(document.title).toBe("实时监控 · OPS")
 
     fireEvent.click(screen.getByRole("button", { name: "外观与主题" }))
     const bundleButton = await screen.findByTitle("曜石玻璃搭配 24K 香槟金", {}, { timeout: 5000 })
@@ -328,9 +333,9 @@ describe("MonitorHeader top-right migrated actions", () => {
     })
     mockUseAppVersion.mockReturnValue({
       data: {
-        name: "ohlao-ops",
-        title: "OHLao Ops",
-        author: "ohlao",
+        name: "ops",
+        title: "OPS",
+        author: "ops",
         version: "1.3.5",
         latest_version: "1.3.6",
         update_available: true,
@@ -361,7 +366,7 @@ describe("MonitorHeader top-right migrated actions", () => {
     const trigger = screen.getByRole("button", { name: "外观与主题" })
     fireEvent.click(trigger)
     const dialog = await screen.findByRole("dialog", { name: "外观设置" })
-    await screen.findByRole("slider", { name: "调整全站字体大小" }, { timeout: 5000 })
+    await screen.findByRole("button", { name: "大号" }, { timeout: 5000 })
     await waitFor(() => {
       expect(dialog.contains(document.activeElement)).toBe(true)
     })
@@ -418,8 +423,20 @@ describe("MonitorHeader top-right migrated actions", () => {
     )
 
     expect(screen.getByRole("link", { name: "渠道管理" })).toHaveAttribute("data-active", "false")
-    expect(screen.getByRole("link", { name: "倍率守护" })).toHaveAttribute("data-active", "true")
+    expect(screen.getByRole("link", { name: "倍率与调价" })).toHaveAttribute("data-active", "true")
     unmount()
+
+    const { unmount: unmountSub } = render(
+      <MemoryRouter initialEntries={["/rates/auto-pricing"]}>
+        <TooltipProvider>
+          <SidebarProvider defaultOpen={true}>
+            <WorkspaceSidebar />
+          </SidebarProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    )
+    expect(screen.getByRole("link", { name: "倍率与调价" })).toHaveAttribute("data-active", "true")
+    unmountSub()
 
     render(
       <MemoryRouter initialEntries={["/rates"]}>

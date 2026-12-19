@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +72,8 @@ type ownedPoolAccountLedger struct {
 }
 
 type ownedPoolAccountLedgerSummary struct {
+	GatewayInstanceID      string   `json:"gateway_instance_id,omitempty"`
+	GatewayRangeOnly       bool     `json:"gateway_range_only,omitempty"`
 	TotalAccounts          int64    `json:"total_accounts"`
 	ActiveAccounts         int64    `json:"active_accounts"`
 	DisabledAccounts       int64    `json:"disabled_accounts"`
@@ -171,8 +174,12 @@ func collectOwnedSiteAccountLedger(c *gin.Context, d *Deps) {
 		fail(c, http.StatusNotFound, err)
 		return
 	}
+	if !ownedSiteIsPool(site) || !site.Enabled {
+		fail(c, http.StatusConflict, fmt.Errorf("请选择启用的号池"))
+		return
+	}
 	billingRange := ohlaoBillingRangeFromQuery(c)
-	ledger, err := collectOwnedPoolAccountLedger(c.Request.Context(), d, site, billingRange)
+	ledger, err := collectOwnedPoolAccountLedger(c.Request.Context(), d, site, billingRange, c.Query("instance_id"))
 	if err != nil {
 		fail(c, http.StatusBadGateway, err)
 		return
@@ -189,6 +196,10 @@ func updateOwnedSiteAccountLedgerCost(c *gin.Context, d *Deps) {
 	site, err := d.OwnedSites.FindByID(id)
 	if err != nil {
 		fail(c, http.StatusNotFound, err)
+		return
+	}
+	if !ownedSiteIsPool(site) || !site.Enabled {
+		fail(c, http.StatusConflict, fmt.Errorf("请选择启用的号池"))
 		return
 	}
 	var in accountLedgerCostInput
@@ -223,7 +234,7 @@ func updateOwnedSiteAccountLedgerCost(c *gin.Context, d *Deps) {
 
 func isGenericOpenSourcePoolKind(kind string) bool {
 	switch kind {
-	case "sub2api", "newapi", "oneapi", "veloera", "claude_relay", "litellm", "gptload", "openai_pool":
+	case "sub2api", "newapi", "oneapi", "veloera", "claude_relay", "litellm", "gptload", "openai_pool", "custom":
 		return true
 	default:
 		return false
@@ -267,6 +278,15 @@ func collectOwnedPool(ctx context.Context, d *Deps, site *storage.OwnedSite) (*o
 		return collectCodex2APIPool(ctx, site, baseURL, secret)
 	case "cpa":
 		return collectCPAPool(ctx, site, baseURL, secret)
+	case "newapi", "oneapi", "veloera":
+		if strings.TrimSpace(secret) != "" {
+			if snap, err := collectNewAPIPool(ctx, site, kind, baseURL, secret); err == nil {
+				return snap, nil
+			} else if cred := parseNewAPISiteCredential(site, secret, baseURL); cred.Mode == "api" {
+				return nil, err
+			}
+		}
+		return collectGenericOpenSourcePool(ctx, site, kind, baseURL, secret)
 	default:
 		return collectGenericOpenSourcePool(ctx, site, kind, baseURL, secret)
 	}
@@ -343,7 +363,7 @@ func collectGenericOpenSourcePool(ctx context.Context, site *storage.OwnedSite, 
 	return snap, nil
 }
 
-func collectOwnedPoolAccountLedger(ctx context.Context, d *Deps, site *storage.OwnedSite, billingRange ohlaoBillingRange) (*ownedPoolAccountLedger, error) {
+func collectOwnedPoolAccountLedger(ctx context.Context, d *Deps, site *storage.OwnedSite, billingRange ohlaoBillingRange, instanceID string) (*ownedPoolAccountLedger, error) {
 	kind := normalizeOwnedSiteKind(site.SiteKind, site.Name, site.URL)
 	if kind != "cpa" && kind != "codex2api" && !isGenericOpenSourcePoolKind(kind) {
 		return nil, fmt.Errorf("site kind %q has no account ledger collector", kind)
@@ -380,12 +400,19 @@ func collectOwnedPoolAccountLedger(ctx context.Context, d *Deps, site *storage.O
 	if err != nil {
 		return nil, err
 	}
-	gatewayBilling, gatewayBillingErr := loadOwnedPoolGatewayBilling(ctx, site, baseURL, billingRange)
+	gatewayBilling, gatewayBillingErr := loadScopedPoolBilling(ctx, d, site, instanceID, billingRange)
 	if kind == "codex2api" {
 		return collectCodex2APIAccountLedger(ctx, site, baseURL, secret, costs, billingRange, gatewayBilling, gatewayBillingErr)
 	}
 	if kind == "cpa" {
 		return collectCPAAccountLedger(ctx, site, baseURL, secret, costs, billingRange, gatewayBilling, gatewayBillingErr)
+	}
+	if (kind == "newapi" || kind == "oneapi" || kind == "veloera") && strings.TrimSpace(secret) != "" {
+		ledger, err := collectNewAPIAccountLedger(ctx, site, kind, baseURL, secret, costs, billingRange, gatewayBilling, gatewayBillingErr)
+		if err != nil {
+			return billingOnlyAccountLedger(site, kind, billingRange, gatewayBilling, gatewayBillingErr, fmt.Errorf("NewAPI 号池采集失败，请检查凭据及连接")), nil
+		}
+		return ledger, nil
 	}
 	if isGenericOpenSourcePoolKind(kind) {
 		if strings.TrimSpace(site.CollectorURL) != "" {
@@ -580,3 +607,142 @@ func emptyOwnedPoolSnapshot(site *storage.OwnedSite, errText string) *ownedPoolS
 	}
 }
 
+func collectNewAPIPool(ctx context.Context, site *storage.OwnedSite, kind, baseURL, secret string) (*ownedPoolSnapshot, error) {
+	cred := parseNewAPISiteCredential(site, secret, baseURL)
+	if cred.Mode != "api" || cred.BaseURL == "" {
+		return nil, fmt.Errorf("NewAPI pool requires Admin API credentials")
+	}
+	client := newNewAPIAdminClient(site.ID, cred, sharedOutboundClient(15*time.Second))
+	quotaPerUnit, version := client.fetchStatus(ctx)
+	channels, err := client.listChannels(ctx, quotaPerUnit)
+	if err != nil {
+		return nil, err
+	}
+	snap := &ownedPoolSnapshot{
+		GeneratedAt: time.Now(),
+		Source:      ohlaoSourceState{Connected: true},
+		SiteID:      site.ID,
+		SiteName:    site.Name,
+		Kind:        kind,
+		Accounts:    make([]ownedPoolAccount, 0, len(channels)),
+		Metrics: map[string]any{
+			"source_mode": "newapi_admin_api",
+		},
+	}
+	if version != "" {
+		snap.Metrics["version"] = version
+	}
+	var totalBalance, totalUsed float64
+	var rtSum, rtCount int64
+	for _, ch := range channels {
+		statusText := "disabled"
+		healthTier := "disabled"
+		latestErr := ""
+		available := ch.Status == 1
+		switch ch.Status {
+		case 1:
+			statusText = "active"
+			healthTier = "healthy"
+		case 3:
+			statusText = "auto_disabled"
+			healthTier = "error"
+			latestErr = "渠道已被 NewAPI 自动禁用"
+		}
+		lastUsed := ""
+		if ch.TestTime > 0 {
+			lastUsed = time.Unix(ch.TestTime, 0).Format(time.RFC3339)
+		}
+		plan := ch.Group
+		if plan == "" {
+			plan = "default"
+		}
+		snap.Accounts = append(snap.Accounts, ownedPoolAccount{
+			ID:          strconv.FormatInt(ch.ID, 10),
+			Name:        ch.Name,
+			Status:      statusText,
+			PlanType:    plan,
+			HealthTier:  healthTier,
+			Available:   available,
+			LastUsedAt:  lastUsed,
+			LatestError: latestErr,
+		})
+		snap.Summary.Total++
+		if available {
+			snap.Summary.Active++
+			snap.Summary.Available++
+		} else {
+			snap.Summary.Unavailable++
+			if ch.Status == 3 {
+				snap.Summary.Error++
+			}
+		}
+		totalBalance += ch.Balance
+		totalUsed += ch.UsedQuota
+		if ch.ResponseTime > 0 {
+			rtSum += ch.ResponseTime
+			rtCount++
+		}
+	}
+	snap.Metrics["total_balance"] = totalBalance
+	snap.Metrics["total_used_quota"] = totalUsed
+	if rtCount > 0 {
+		snap.Metrics["avg_response_time_ms"] = rtSum / rtCount
+	}
+	return snap, nil
+}
+
+func collectNewAPIAccountLedger(
+	ctx context.Context,
+	site *storage.OwnedSite,
+	kind, baseURL, secret string,
+	costs map[string]storage.OwnedPoolAccountCost,
+	billingRange ohlaoBillingRange,
+	gatewayBilling ownedPoolGatewayBilling,
+	gatewayBillingErr error,
+) (*ownedPoolAccountLedger, error) {
+	cred := parseNewAPISiteCredential(site, secret, baseURL)
+	if cred.Mode != "api" || cred.BaseURL == "" {
+		return nil, fmt.Errorf("NewAPI account ledger requires Admin API credentials")
+	}
+	client := newNewAPIAdminClient(site.ID, cred, sharedOutboundClient(15*time.Second))
+	quotaPerUnit, _ := client.fetchStatus(ctx)
+	channels, err := client.listChannels(ctx, quotaPerUnit)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]ownedPoolAccountLedgerItem, 0, len(channels))
+	for _, ch := range channels {
+		plan := ch.Group
+		if plan == "" {
+			plan = "default"
+		}
+		lastUsed := ""
+		if ch.TestTime > 0 {
+			lastUsed = time.Unix(ch.TestTime, 0).Format(time.RFC3339)
+		}
+		items = append(items, ownedPoolAccountLedgerItem{
+			ID:          strconv.FormatInt(ch.ID, 10),
+			Name:        ch.Name,
+			DisplayName: ch.Name,
+			AccountKind: "channel",
+			Provider:    kind,
+			PlanType:    plan,
+			Disabled:    ch.Status != 1,
+			Currency:    "USD",
+			LastUsedAt:  lastUsed,
+		})
+	}
+	applyAccountLedgerCosts(items, costs)
+	sortAccountLedgerItems(items)
+	ledger := &ownedPoolAccountLedger{
+		GeneratedAt: time.Now(),
+		Source:      ohlaoSourceState{Connected: true},
+		SiteID:      site.ID,
+		SiteName:    site.Name,
+		Kind:        kind,
+		Summary:     summarizeAccountLedger(items),
+		Items:       items,
+	}
+	applyGatewayBillingToAccountLedger(ledger, billingRange, gatewayBilling, gatewayBillingErr)
+	return ledger, nil
+}

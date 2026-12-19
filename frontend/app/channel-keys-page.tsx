@@ -6,6 +6,7 @@ import { AlertTriangle, Database, KeyRound, Plus, RefreshCw } from "lucide-react
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { PageHeader } from "@/components/ui/page-header"
+import { RouteViewTabs } from "@/components/ui/route-view-tabs"
 import {
   Select,
   SelectContent,
@@ -13,8 +14,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { InstanceDataNotice } from "@/components/monitor/instance-data-notice"
-import { Sub2APIRequiredNotice } from "@/components/monitor/sub2api-required-notice"
 import { apiFetch } from "@/lib/api"
 import type {
   Channel,
@@ -68,10 +67,16 @@ import {
 } from "@/features/channel-keys/shared"
 
 export default function ChannelKeysPage() {
+  const { selectedInstanceID } = useOpsWorkspace()
+  return <ChannelKeyWorkspace key={selectedInstanceID} />
+}
+
+function ChannelKeyWorkspace() {
   const { isMainInstance } = useOpsWorkspace()
   const capabilities = useSystemCapabilities()
-  const sub2Connected = capabilities.data?.sub2api_connected !== false
+  const sub2Connected = capabilities.data?.sub2api_connected === true
   const mainSub2Enabled = isMainInstance && sub2Connected
+  const workspaceEnabled = true
 
   const [searchParams, setSearchParams] = useSearchParams()
   const rawView = (searchParams.get("view") || "").toLowerCase()
@@ -99,12 +104,25 @@ export default function ChannelKeysPage() {
     return channelList[0].id
   }, [channelList, paramChannelID])
 
-  const [workspace, setWorkspace] = useState<ChannelKeyWorkspaceResponse | null>(null)
+  const [rawWorkspace, setWorkspace] = useState<ChannelKeyWorkspaceResponse | null>(null)
+  const workspace = useMemo(() => {
+    if (!rawWorkspace || rawWorkspace.channel.id !== selectedChannelID) return null
+    if (mainSub2Enabled) return rawWorkspace
+    const linked = rawWorkspace.items.filter(item => item.linked_channel_ids?.length).length
+    return { ...rawWorkspace, can_write: false, sub2api_connected: false, sub2api_groups: [], platform_defaults: [],
+      items: rawWorkspace.items.map(item => ({ ...item, linked_accounts: [], synced_to_sub2api: false })),
+      summary: { ...rawWorkspace.summary, synced_keys: linked, unsynced_keys: rawWorkspace.items.length - linked } }
+  }, [rawWorkspace, selectedChannelID, mainSub2Enabled, isMainInstance])
   const [loading, setLoading] = useState(false)
   const [syncingRates, setSyncingRates] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [search, setSearch] = useState("")
+  const paramQuery = searchParams.get("q") || ""
+  const [search, setSearch] = useState(paramQuery)
   const [syncFilter, setSyncFilter] = useState<SyncFilter>("all")
+
+  useEffect(() => {
+    setSearch(paramQuery)
+  }, [paramQuery, paramChannelID])
   const [revealedKeys, setRevealedKeys] = useState<Record<number, string>>({})
   const [revealingID, setRevealingID] = useState<number | null>(null)
   const [selectedKeyIDs, setSelectedKeyIDs] = useState<number[]>([])
@@ -200,16 +218,16 @@ export default function ChannelKeysPage() {
   useEffect(() => {
     setRevealedKeys({})
     setSelectedKeyIDs([])
-    if (mainSub2Enabled && selectedChannelID != null) {
+    if (workspaceEnabled && selectedChannelID != null) {
       void loadWorkspace(selectedChannelID, false)
     } else {
       setWorkspace(null)
     }
-  }, [loadWorkspace, mainSub2Enabled, selectedChannelID])
+  }, [loadWorkspace, workspaceEnabled, selectedChannelID])
 
   const { refreshing: manualRefreshing, triggerRefresh } = useManualRefresh({
     onRefresh: async () => {
-      if (selectedChannelID != null && mainSub2Enabled) {
+      if (selectedChannelID != null && workspaceEnabled) {
         await loadWorkspace(selectedChannelID, false)
       }
     },
@@ -231,8 +249,8 @@ export default function ChannelKeysPage() {
     const items = workspace?.items ?? []
     const kw = search.trim().toLowerCase()
     return items.filter((item) => {
-      if (syncFilter === "synced" && !item.synced_to_sub2api) return false
-      if (syncFilter === "unsynced" && item.synced_to_sub2api) return false
+      if (syncFilter === "synced" && !(item.synced_to_sub2api || item.linked_channel_ids?.length)) return false
+      if (syncFilter === "unsynced" && (item.synced_to_sub2api || item.linked_channel_ids?.length)) return false
       if (syncFilter === "active" && item.status !== "active") return false
       if (syncFilter === "disabled" && item.status !== "disabled") return false
       if (!kw) return true
@@ -270,7 +288,7 @@ export default function ChannelKeysPage() {
   }, [selectedVisibleItems])
 
   const selectedUnsyncedItems = useMemo(
-    () => selectedVisibleItems.filter((item) => !item.synced_to_sub2api),
+    () => selectedVisibleItems.filter((item) => !(item.synced_to_sub2api || item.linked_channel_ids?.length)),
     [selectedVisibleItems],
   )
   const selectedDisabledItems = useMemo(
@@ -355,7 +373,7 @@ export default function ChannelKeysPage() {
       ...currentForm,
       group: channel.type === "newapi" ? group.name : currentForm.group,
       group_id: channel.type !== "newapi" && group.id != null ? String(group.id) : currentForm.group_id,
-      name: currentForm.name.trim() ? currentForm.name : `ohlao-${group.name}`,
+      name: currentForm.name.trim() ? currentForm.name : `ops-${group.name}`,
       sub2_name: `${chPrefix}${group.name}`,
       sub2_platform: plat,
       sub2_base_url: def.base_url,
@@ -397,7 +415,8 @@ export default function ChannelKeysPage() {
     }
     if (channel.type === "newapi") {
       next.group = item.group ?? ""
-      next.remain_quota = item.quota ? String(item.quota) : "0"
+      const remainUSD = Math.max(0, Math.round(((item.quota ?? 0) - (item.quota_used ?? 0)) * 10000) / 10000)
+      next.remain_quota = String(remainUSD)
       next.unlimited_quota = !!item.unlimited_quota
       next.expired_time = item.expired_time != null ? String(item.expired_time) : "-1"
       next.model_limits_enabled = !!item.model_limits_enabled
@@ -437,7 +456,7 @@ export default function ChannelKeysPage() {
                 name: form.name.trim(),
                 status: form.status,
                 group: form.group.trim(),
-                remain_quota: optionalInt(form.remain_quota) ?? 0,
+                quota: optionalFloat(form.remain_quota) ?? 0,
                 unlimited_quota: form.unlimited_quota,
                 expired_time: optionalInt(form.expired_time) ?? -1,
                 model_limits_enabled: form.model_limits_enabled,
@@ -472,7 +491,7 @@ export default function ChannelKeysPage() {
           ? {
               name: form.name.trim(),
               group: form.group.trim(),
-              remain_quota: optionalInt(form.remain_quota) ?? 0,
+              quota: optionalFloat(form.remain_quota) ?? 0,
               unlimited_quota: form.unlimited_quota,
               expired_time: optionalInt(form.expired_time) ?? -1,
               model_limits_enabled: form.model_limits_enabled,
@@ -495,9 +514,9 @@ export default function ChannelKeysPage() {
 
       const body: Record<string, unknown> = {
         ...upstreamPayload,
-        sync_to_sub2api: form.sync_to_sub2api,
+        sync_to_sub2api: Boolean(workspace?.can_write && form.sync_to_sub2api),
       }
-      if (form.sync_to_sub2api) {
+      if (workspace?.can_write && form.sync_to_sub2api) {
         if (!form.sub2_base_url.trim()) throw new Error("请填写 Sub2API 上游 Base URL")
         const def = defaultForPlatform(workspace, form.sub2_platform)
         body.sub2api = {
@@ -562,6 +581,7 @@ export default function ChannelKeysPage() {
   }
 
   async function submitSyncExisting(confirmMixed = false) {
+    if (!workspace?.can_write) return
     if (!syncingKey || !selectedChannelID) return
     setSyncSubSubmitting(true)
     setSyncSubError(null)
@@ -608,7 +628,7 @@ export default function ChannelKeysPage() {
       await apiFetch(`/channels/${selectedChannelID}/api-keys/${deletingKey.id}/delete`, {
         method: "POST",
         body: JSON.stringify({
-          sub2api_action: deletingKey.linked_accounts.length > 0 ? deleteLinkAction : "none",
+          sub2api_action: workspace?.can_write && deletingKey.linked_accounts.length > 0 ? deleteLinkAction : "none",
           account_ids: deletingKey.linked_accounts.map((a) => a.id),
         }),
       })
@@ -672,6 +692,7 @@ export default function ChannelKeysPage() {
   }
 
   async function runBulkGroupUpdate(onlyConflicts = false) {
+    if (!workspace?.can_write) return
     if (!selectedChannelID) return
     const selectedGroupByID = new Map<number, ChannelKeySub2APIGroupOption>()
     for (const g of sub2Groups) selectedGroupByID.set(g.id, g)
@@ -771,6 +792,7 @@ export default function ChannelKeysPage() {
   }
 
   async function runBulkSync(onlyConflicts = false) {
+    if (!workspace?.can_write) return
     if (!selectedChannelID || !channel) return
     let tasks: Array<{ item: ChannelKeyWorkspaceItem; payload: Record<string, unknown> }>
     if (onlyConflicts) {
@@ -946,7 +968,7 @@ export default function ChannelKeysPage() {
         await apiFetch(`/channels/${selectedChannelID}/api-keys/${item.id}/delete`, {
           method: "POST",
           body: JSON.stringify({
-            sub2api_action: item.linked_accounts.length > 0 ? bulkDeleteAction : "none",
+            sub2api_action: workspace?.can_write && item.linked_accounts.length > 0 ? bulkDeleteAction : "none",
             account_ids: item.linked_accounts.map((a) => a.id),
           }),
         })
@@ -998,12 +1020,12 @@ export default function ChannelKeysPage() {
   }, [channel, upstreamGroups, form.group, form.group_id])
 
   const channelKeysCommands = useMemo<PageContextCommand[]>(() => {
-    if (redirectToAutopilot || redirectToKeyHub || !mainSub2Enabled || !selectedChannelID) return []
+    if (redirectToAutopilot || redirectToKeyHub || !selectedChannelID) return []
     return [
       {
         id: "channel-keys-create",
         title: `新建上游密钥${channel ? `（${channel.name}）` : ""}`,
-        subtitle: "在上游渠道建 Key 并可选一键同步到我方 Sub2API",
+        subtitle: "在本站的上游渠道创建密钥",
         keywords: "create new key 新建 密钥 添加",
         icon: Plus,
         action: () => openCreateDialog(),
@@ -1011,14 +1033,14 @@ export default function ChannelKeysPage() {
       {
         id: "channel-keys-sync-rates",
         title: "同步当前渠道上游倍率与密钥",
-        subtitle: "立即拉取最新上游分组倍率并重新匹配 Sub2API 绑定关系",
+        subtitle: "立即拉取最新上游分组倍率并核对本站绑定关系",
         keywords: "sync rates 同步 倍率 刷新 密钥",
         icon: RefreshCw,
         action: () => void loadWorkspace(selectedChannelID, true),
       },
       {
         id: "channel-keys-filter-unsynced",
-        title: "仅看未接入 Sub2API 的密钥",
+        title: "仅看未接入本站的密钥",
         subtitle: "快速筛选待同步至我方分组的游离上游 Key",
         keywords: "unsynced 未接入 筛选",
         icon: KeyRound,
@@ -1026,8 +1048,8 @@ export default function ChannelKeysPage() {
       },
       {
         id: "channel-keys-filter-synced",
-        title: "仅看已接入 Sub2API 的密钥",
-        subtitle: "核对当前渠道已绑定到我方账号与分组的 Key",
+        title: "仅看已接入本站的密钥",
+        subtitle: "核对当前渠道已绑定到本站的 Key",
         keywords: "synced 已接入 筛选",
         icon: Database,
         action: () => setSyncFilter("synced"),
@@ -1035,7 +1057,7 @@ export default function ChannelKeysPage() {
     ]
     // openCreateDialog 引用当前渲染上下文状态，稳定随 selectedChannelID/channel 更新即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [channel, loadWorkspace, mainSub2Enabled, redirectToAutopilot, redirectToKeyHub, selectedChannelID])
+  }, [channel, loadWorkspace, redirectToAutopilot, redirectToKeyHub, selectedChannelID])
   usePageCommands("channel-keys", channelKeysCommands)
 
   if (redirectToAutopilot) {
@@ -1045,35 +1067,26 @@ export default function ChannelKeysPage() {
     return <Navigate to="/channels/key-hub" replace />
   }
 
-  if (!isMainInstance) {
-    return (
-      <div className="space-y-4">
-        <InstanceDataNotice
-          title="单渠道密钥工作台仅作用于 Sub2API 主站"
-          detail="当前处于副站实例视图，渠道密钥同步与账号绑定仅面向 Sub2API 主站账号池，已隔离主站密钥操作。请切回「Sub2API 主站」管理。"
-        />
-      </div>
-    )
-  }
-
-  if (capabilities.data && !capabilities.data.sub2api_connected) {
-    return (
-      <div className="space-y-4">
-        <Sub2APIRequiredNotice
-          feature="单渠道密钥与 Sub2API 联动"
-          description="单渠道密钥工作台需要将上游密钥自动关联或发送到 Sub2API 主站账号池，请先配置并连接 Sub2API 主站。"
-        />
-      </div>
-    )
-  }
-
   return (
     <div className="space-y-4">
+      {!mainSub2Enabled ? (
+        <div className="rounded-[var(--ui-radius)] border border-brand/25 bg-brand/5 px-3 py-2 text-xs text-muted-foreground">
+          在此管理上游密钥。接入主站时，请前往智能调控，选择销售组并核对货源。
+        </div>
+      ) : null}
       <PageHeader
         icon={<KeyRound className="size-4" />}
         title="单渠道密钥"
         filters={
           <>
+            <RouteViewTabs
+              ariaLabel="密钥管理视图切换"
+              activePath="/channels/keys"
+              items={[
+                { to: "/channels/key-hub", label: "全网密钥池", icon: Database },
+                { to: "/channels/keys", label: "单渠道密钥", icon: KeyRound },
+              ]}
+            />
             {channelList.length > 0 ? (
               <Select value={selectedChannelID != null ? String(selectedChannelID) : ""} onValueChange={handleSelectChannel}>
                 <SelectTrigger className="h-8 w-56 bg-background text-xs sm:w-64" aria-label="选择上游渠道">
@@ -1135,12 +1148,12 @@ export default function ChannelKeysPage() {
         }
       />
 
-      {workspace && !workspace.sub2api_connected ? (
+      {isMainInstance && workspace && !workspace.sub2api_connected ? (
         <div className="flex items-center gap-2 rounded-[var(--ui-radius)] border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
           <AlertTriangle className="size-4 shrink-0" />
           <span>当前未连接 Sub2API 数据库，仅展示上游密钥与倍率；配置主站数据库连接后即可自动关联我方账号与分组。</span>
         </div>
-      ) : workspace && !workspace.can_write && workspace.write_disabled_reason ? (
+      ) : isMainInstance && workspace && !workspace.can_write && workspace.write_disabled_reason ? (
         <div className="flex items-center gap-2 rounded-[var(--ui-radius)] border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
           <AlertTriangle className="size-4 shrink-0" />
           <span>只读提示：{workspace.write_disabled_reason}</span>
@@ -1148,6 +1161,7 @@ export default function ChannelKeysPage() {
       ) : null}
 
       <ChannelKeysTableCard
+        newAPI={!isMainInstance}
         selectedChannelID={selectedChannelID}
         channel={channel}
         workspace={workspace}

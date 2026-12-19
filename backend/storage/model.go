@@ -12,6 +12,8 @@ const (
 	// 只提供 Bearer yz_ 开放 API：型号清单（自带单价）+ 钱包余额。
 	ChannelTypeWeixiang ChannelType = "weixiang"
 	ChannelTypeKunzai   ChannelType = "kunzai"
+	// ChannelTypeOllama Ollama Cloud 官方云余额监控（GET /api/balance + Bearer API Key）。
+	ChannelTypeOllama ChannelType = "ollama"
 )
 
 // CredentialMode 渠道凭据模式：
@@ -38,8 +40,10 @@ const (
 //
 // 复用 PasswordCipher 而不新增 TokenCipher 是为了让现有的 GORM 行 / 加密路径 / 迁移流程零变动。
 type Channel struct {
+	AssignedKeyIDs         []int64        `gorm:"type:text;serializer:json" json:"assigned_key_ids,omitempty"`
+	InstanceID             string         `gorm:"size:64;not null;default:'';uniqueIndex:idx_channel_owner_name" json:"instance_id"`
 	ID                     uint           `gorm:"primaryKey" json:"id"`
-	Name                   string         `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	Name                   string         `gorm:"size:128;not null;uniqueIndex:idx_channel_owner_name" json:"name"`
 	Type                   ChannelType    `gorm:"size:32;not null;index" json:"type"`
 	SiteURL                string         `gorm:"size:512;not null" json:"site_url"`
 	ExternalRechargeURL    string         `gorm:"size:512" json:"external_recharge_url,omitempty"`
@@ -66,13 +70,18 @@ type Channel struct {
 	MonitorEnabled     bool `gorm:"default:true" json:"monitor_enabled"`
 
 	// 最近一次采集结果（聚合视图，便于列表页直接展示）
-	LastBalance   *float64   `json:"last_balance,omitempty"`
-	LastBalanceAt *time.Time `json:"last_balance_at,omitempty"`
+	LastBalance       *float64   `json:"last_balance,omitempty"`
+	LastBalanceAt     *time.Time `json:"last_balance_at,omitempty"`
+	LastBalanceDetail string     `gorm:"type:text" json:"-"`
 	// BalanceAlertState 记录余额提醒状态（空/ok/low/exhausted），用于只在状态迁移时通知。
 	BalanceAlertState string     `gorm:"size:16;not null;default:''" json:"-"`
 	TodayCost         *float64   `json:"today_cost,omitempty"`
 	TotalCost         *float64   `json:"total_cost,omitempty"`
 	LastError         string     `gorm:"type:text" json:"last_error,omitempty"`
+	LoginFailCount    int        `gorm:"not null;default:0" json:"login_fail_count,omitempty"`
+	LoginFailureKind  string     `gorm:"size:32;not null;default:''" json:"login_failure_kind,omitempty"`
+	LoginRetryAt      *time.Time `json:"login_retry_at,omitempty"`
+	LoginBackoffFp    string     `gorm:"size:64;not null;default:''" json:"-"`
 	ArchivedAt        *time.Time `gorm:"index" json:"archived_at,omitempty"`
 	ArchiveReason     string     `gorm:"type:text" json:"archive_reason,omitempty"`
 
@@ -83,28 +92,36 @@ type Channel struct {
 func (Channel) TableName() string { return "channels" }
 
 // OwnedSite 是我们自己的入口 / 主站监控目标，和上游渠道分开。
+type PoolGatewayBinding struct {
+	InstanceID    string `json:"instance_id"`
+	TargetID      int64  `json:"target_id"`            // Sub2API account or NewAPI channel, scoped to InstanceID.
+	ChannelID     uint   `json:"channel_id,omitempty"` // Instance-owned OPS connector, when known.
+	UpstreamKeyID int64  `json:"upstream_key_id,omitempty"`
+}
+
 type OwnedSite struct {
-	ID                        uint       `gorm:"primaryKey" json:"id"`
-	Name                      string     `gorm:"size:128;not null;uniqueIndex" json:"name"`
-	URL                       string     `gorm:"size:512;not null" json:"url"`
-	SiteKind                  string     `gorm:"size:32;not null;default:'custom'" json:"site_kind"`
-	SiteRole                  string     `gorm:"size:16;not null;default:''" json:"site_role,omitempty"`
-	ExpectedStatus            int        `gorm:"not null;default:200" json:"expected_status"`
-	Enabled                   bool       `gorm:"default:true" json:"enabled"`
-	SortOrder                 int        `gorm:"not null;default:1" json:"sort_order"`
-	CollectorURL              string     `gorm:"size:512" json:"collector_url,omitempty"`
-	BillingURLs               string     `gorm:"type:text" json:"billing_urls,omitempty"`
-	CollectorSecretCipher     string     `gorm:"size:4096" json:"-"`
-	CollectorEnabled          bool       `gorm:"default:false" json:"collector_enabled"`
-	CollectorSecretConfigured bool       `gorm:"-" json:"collector_secret_configured"`
-	LastStatus                *int       `json:"last_status,omitempty"`
-	LastLatencyMS             *int64     `json:"last_latency_ms,omitempty"`
-	LastCheckedAt             *time.Time `json:"last_checked_at,omitempty"`
-	LastError                 string     `gorm:"type:text" json:"last_error,omitempty"`
-	LastPoolCheckedAt         *time.Time `json:"last_pool_checked_at,omitempty"`
-	LastPoolError             string     `gorm:"type:text" json:"last_pool_error,omitempty"`
-	CreatedAt                 time.Time  `json:"created_at"`
-	UpdatedAt                 time.Time  `json:"updated_at"`
+	GatewayBindings           []PoolGatewayBinding `gorm:"type:text;serializer:json" json:"gateway_bindings,omitempty"`
+	ID                        uint                 `gorm:"primaryKey" json:"id"`
+	Name                      string               `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	URL                       string               `gorm:"size:512;not null" json:"url"`
+	SiteKind                  string               `gorm:"size:32;not null;default:'custom'" json:"site_kind"`
+	SiteRole                  string               `gorm:"size:16;not null;default:''" json:"site_role,omitempty"`
+	ExpectedStatus            int                  `gorm:"not null;default:200" json:"expected_status"`
+	Enabled                   bool                 `gorm:"default:true" json:"enabled"`
+	SortOrder                 int                  `gorm:"not null;default:1" json:"sort_order"`
+	CollectorURL              string               `gorm:"size:512" json:"collector_url,omitempty"`
+	BillingURLs               string               `gorm:"type:text" json:"billing_urls,omitempty"`
+	CollectorSecretCipher     string               `gorm:"size:4096" json:"-"`
+	CollectorEnabled          bool                 `gorm:"default:false" json:"collector_enabled"`
+	CollectorSecretConfigured bool                 `gorm:"-" json:"collector_secret_configured"`
+	LastStatus                *int                 `json:"last_status,omitempty"`
+	LastLatencyMS             *int64               `json:"last_latency_ms,omitempty"`
+	LastCheckedAt             *time.Time           `json:"last_checked_at,omitempty"`
+	LastError                 string               `gorm:"type:text" json:"last_error,omitempty"`
+	LastPoolCheckedAt         *time.Time           `json:"last_pool_checked_at,omitempty"`
+	LastPoolError             string               `gorm:"type:text" json:"last_pool_error,omitempty"`
+	CreatedAt                 time.Time            `json:"created_at"`
+	UpdatedAt                 time.Time            `json:"updated_at"`
 }
 
 func (OwnedSite) TableName() string { return "owned_sites" }
@@ -443,6 +460,7 @@ type CaptchaConfig struct {
 	Extra        string              `gorm:"type:text" json:"extra,omitempty"`
 	Enabled      bool                `gorm:"default:true" json:"enabled"`
 	ProxyEnabled bool                `gorm:"default:false" json:"proxy_enabled"`
+	Currency     string              `gorm:"size:16;not null;default:''" json:"currency,omitempty"`
 	LastBalance  *float64            `json:"last_balance,omitempty"`
 	BalanceUnit  string              `gorm:"size:32" json:"balance_unit,omitempty"`
 	BalanceAt    *time.Time          `json:"balance_at,omitempty"`
@@ -484,13 +502,13 @@ func (RateSnapshot) TableName() string { return "rate_snapshots" }
 // RateChangeLog 倍率变化历史。每次扫描发现差异时写入一行。
 type RateChangeLog struct {
 	ID                 uint      `gorm:"primaryKey" json:"id"`
-	ChannelID          uint      `gorm:"not null;index" json:"channel_id"`
+	ChannelID          uint      `gorm:"not null;index;index:idx_rate_change_logs_ch_changed" json:"channel_id"`
 	ModelName          string    `gorm:"size:256;not null;index" json:"model_name"`
 	OldRatio           *float64  `json:"old_ratio,omitempty"`
 	NewRatio           float64   `gorm:"not null" json:"new_ratio"`
 	OldCompletionRatio *float64  `json:"old_completion_ratio,omitempty"`
 	NewCompletionRatio float64   `json:"new_completion_ratio"`
-	ChangedAt          time.Time `gorm:"not null;index" json:"changed_at"`
+	ChangedAt          time.Time `gorm:"not null;index;index:idx_rate_change_logs_ch_changed" json:"changed_at"`
 }
 
 func (RateChangeLog) TableName() string { return "rate_change_logs" }
@@ -518,7 +536,7 @@ type BalanceSnapshot struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
 	ChannelID uint      `gorm:"not null;index:idx_balance_snapshots_channel_sampled" json:"channel_id"`
 	Balance   float64   `gorm:"not null" json:"balance"`
-	SampledAt time.Time `gorm:"not null;index:idx_balance_snapshots_channel_sampled" json:"sampled_at"`
+	SampledAt time.Time `gorm:"not null;index;index:idx_balance_snapshots_channel_sampled" json:"sampled_at"`
 }
 
 func (BalanceSnapshot) TableName() string { return "balance_snapshots" }
@@ -545,7 +563,7 @@ type CostSnapshot struct {
 	ChannelID uint      `gorm:"not null;index:idx_cost_snapshots_channel_sampled" json:"channel_id"`
 	TodayCost float64   `gorm:"not null" json:"today_cost"`
 	TotalCost *float64  `json:"total_cost,omitempty"`
-	SampledAt time.Time `gorm:"not null;index:idx_cost_snapshots_channel_sampled" json:"sampled_at"`
+	SampledAt time.Time `gorm:"not null;index;index:idx_cost_snapshots_channel_sampled" json:"sampled_at"`
 }
 
 func (CostSnapshot) TableName() string { return "cost_snapshots" }
@@ -585,12 +603,14 @@ func (ChannelUsageCapture) TableName() string { return "channel_usage_captures" 
 // ChannelUsageRecord stores the immutable upstream usage-log fields needed for
 // local historical accounting and a later read-only reconciliation.
 type ChannelUsageRecord struct {
+	RequestID       string    `json:"-"`
+	Model           string    `json:"-"`
 	ID              uint      `gorm:"primaryKey" json:"id"`
-	ChannelID       uint      `gorm:"not null;uniqueIndex:idx_channel_upstream_usage;index" json:"channel_id"`
+	ChannelID       uint      `gorm:"not null;uniqueIndex:idx_channel_upstream_usage;index;index:idx_usage_rec_ch_date;index:idx_usage_rec_ch_key_occ" json:"channel_id"`
 	UpstreamUsageID int64     `gorm:"not null;uniqueIndex:idx_channel_upstream_usage" json:"upstream_usage_id"`
-	APIKeyID        int64     `gorm:"not null;index" json:"api_key_id"`
-	CostDate        string    `gorm:"size:16;not null;index" json:"cost_date"`
-	OccurredAt      time.Time `gorm:"not null;index" json:"occurred_at"`
+	APIKeyID        int64     `gorm:"not null;index;index:idx_usage_rec_ch_key_occ" json:"api_key_id"`
+	CostDate        string    `gorm:"size:16;not null;index;index:idx_usage_rec_ch_date" json:"cost_date"`
+	OccurredAt      time.Time `gorm:"not null;index;index:idx_usage_rec_ch_key_occ" json:"occurred_at"`
 	ActualCost      float64   `gorm:"not null" json:"actual_cost"`
 	Cost            float64   `gorm:"not null" json:"cost"`
 	CapturedAt      time.Time `gorm:"not null;index" json:"captured_at"`
@@ -735,7 +755,7 @@ type NotificationLog struct {
 	Body              string            `gorm:"type:text" json:"body"`
 	Success           bool              `gorm:"not null" json:"success"`
 	ErrorMessage      string            `gorm:"type:text" json:"error_message,omitempty"`
-	SentAt            time.Time         `gorm:"not null;index:idx_notification_logs_event_sent" json:"sent_at"`
+	SentAt            time.Time         `gorm:"not null;index;index:idx_notification_logs_event_sent" json:"sent_at"`
 }
 
 func (NotificationLog) TableName() string { return "notification_logs" }
@@ -772,12 +792,12 @@ const (
 // MonitorLog 每次扫描 / 登录尝试的结果，便于诊断失败。
 type MonitorLog struct {
 	ID           uint       `gorm:"primaryKey" json:"id"`
-	ChannelID    uint       `gorm:"not null;index" json:"channel_id"`
+	ChannelID    uint       `gorm:"not null;index;index:idx_monitor_logs_ch_started" json:"channel_id"`
 	Job          MonitorJob `gorm:"size:32;not null;index" json:"job"`
 	Success      bool       `gorm:"not null" json:"success"`
 	ErrorMessage string     `gorm:"type:text" json:"error_message,omitempty"`
 	DurationMS   int64      `json:"duration_ms"`
-	StartedAt    time.Time  `gorm:"not null;index" json:"started_at"`
+	StartedAt    time.Time  `gorm:"not null;index;index:idx_monitor_logs_ch_started" json:"started_at"`
 	FinishedAt   time.Time  `json:"finished_at"`
 }
 

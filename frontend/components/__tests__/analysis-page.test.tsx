@@ -24,6 +24,7 @@ vi.mock('@/lib/api', () => ({
 }))
 
 vi.mock('@/lib/ops-workspace-context', () => ({
+  useOptionalOpsWorkspace: () => ({ selectedInstanceID: 'main' }),
   useOpsWorkspace: () => ({
     isMainInstance: true,
     selectedInstanceID: 'main',
@@ -55,6 +56,7 @@ vi.mock('@/lib/queries', async (importOriginal) => {
           name: 'CPA Pool Demo',
           url: 'https://cpa.example.com',
           site_kind: 'cpa',
+          enabled: true,
           collector_enabled: true,
           check_interval_minutes: 5,
           status: 'online',
@@ -342,5 +344,25 @@ describe('AnalysisPage', () => {
     const rankLink = screen.getByRole('link', { name: /查看全部渠道排行/ })
     expect(rankLink.getAttribute('href')).toBe('/analysis/channels')
     expect(screen.queryByText('渠道累计毛利排行')).toBeNull()
+  })
+
+  it('does not crash when cashflow summary returns null channels after midnight reset', () => {
+    const current = mockUseOHLaoCashflowSummary()
+    mockUseOHLaoCashflowSummary.mockReturnValue({
+      ...current,
+      data: {
+        ...current.data,
+        channels: null as unknown as [],
+      },
+    })
+
+    render(
+      <MemoryRouter>
+        <AnalysisPage />
+      </MemoryRouter>,
+    )
+
+    expect(screen.getByRole('heading', { name: '渠道经营分析' })).toBeTruthy()
+    expect(screen.getByTitle('当前区间暂无上游充值变动')).toBeTruthy()
   })
 })

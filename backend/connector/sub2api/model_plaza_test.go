@@ -16,9 +16,10 @@ func TestModelPlazaCompleteness(t *testing.T) {
 		complete, wantErr bool
 	}{
 		{"groups not models", `{"code":0,"data":{"total":2,"groups":[{"models":[{"name":"one"}]},{"models":[]}]}}`, true, false},
+		{"named empty group null models", `{"code":0,"data":{"groups":[{"id":1,"name":"g1","models":[{"name":"one"}]},{"id":2,"name":"empty","models":null}]}}`, true, false},
 		{"business failure", `{"code":7,"data":{"groups":[{"models":[{"name":"one"}]}]}}`, false, true},
 		{"missing code", `{"data":{"groups":[{"models":[{"name":"one"}]}]}}`, false, true},
-		{"missing list", `{"code":0,"data":{"groups":[{"models":[{"name":"one"}]},{}]}}`, false, false},
+		{"missing list on anonymous group", `{"code":0,"data":{"groups":[{"models":[{"name":"one"}]},{}]}}`, false, false},
 		{"ambiguous total", `{"code":0,"data":{"total":20,"groups":[{"models":[{"name":"one"}]}]}}`, true, false},
 		{"outer partial", `{"code":0,"partial":true,"data":{"groups":[{"models":[{"name":"one"}]}]}}`, false, false},
 		{"more pages", `{"code":0,"data":{"page":1,"pages":2,"groups":[{"models":[{"name":"one"}]}]}}`, false, false},
@@ -30,7 +31,7 @@ func TestModelPlazaCompleteness(t *testing.T) {
 				if r.Header.Get("Authorization") != "Bearer test-access" {
 					t.Error("changed authorization")
 				}
-				io.WriteString(w, tc.body)
+				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
 			got, err := New().GetModelPlaza(context.Background(), &connector.Channel{SiteURL: server.URL}, &connector.AuthSession{AccessToken: "test-access", APIKey: "unused"})

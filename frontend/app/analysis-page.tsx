@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Link } from "react-router-dom"
+import { Link, useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 import { ArrowUpRight, ChartNoAxesCombined, Check, Download, ReceiptText, RefreshCw } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -41,6 +41,7 @@ import {
   todayMargin,
 } from "@/features/operations/shared"
 import { TodayOperationsDashboard } from "@/features/ledger/today-dashboard"
+import { NewAPIAnalysisWorkspace, resolveActiveNewAPISite } from "@/features/ledger/newapi-analysis-workspace"
 
 const CASHFLOW_INCLUSIONS_STORAGE_KEY = "ohlao.cashflow.inclusions.v1"
 
@@ -80,6 +81,7 @@ function readCashflowInclusions(): CashflowInclusions {
 }
 
 export default function AnalysisPage() {
+  const navigate = useNavigate()
   const { isMainInstance, selectedInstanceID } = useOpsWorkspace()
   const capabilities = useSystemCapabilities()
   const channels = useChannels()
@@ -181,6 +183,11 @@ export default function AnalysisPage() {
       }))
   }, [historySnapshot?.items])
 
+  const activeNewAPISite = resolveActiveNewAPISite(isMainInstance, selectedInstanceID, ownedSites.data, capabilities.data)
+  if (activeNewAPISite) {
+    return <NewAPIAnalysisWorkspace site={activeNewAPISite} mode="overview" pools={accountPoolSites} />
+  }
+
   if (!isMainInstance) {
     return (
       <div className="space-y-3">
@@ -224,7 +231,7 @@ export default function AnalysisPage() {
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement("a")
       anchor.href = url
-      anchor.download = `OHLao经营分析-${historySnapshot?.range_label ?? analysisRange}-${shanghaiDate()}.xlsx`
+      anchor.download = `OPS经营分析-${historySnapshot?.range_label ?? analysisRange}-${shanghaiDate()}.xlsx`
       anchor.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (error) {
@@ -272,6 +279,7 @@ export default function AnalysisPage() {
     (cashflowInclusions.includeCDK ? cdkOrders : 0) +
     (cashflowInclusions.includeAdminManual ? adminManualOrders : 0) +
     (cashflowInclusions.includeBonus ? bonusCreditRecords : 0)
+  const cashflowChannels = Array.isArray(cashflowData?.channels) ? cashflowData.channels : []
   const totalCashOut = cashflowData?.cash_out?.total_paid ?? 0
   const effectiveNetCashflow = effectiveCashIn - totalCashOut
   const discountSavings = Math.max(
@@ -484,7 +492,7 @@ export default function AnalysisPage() {
                 </p>
                 {cashflowData ? (
                   <p className="text-[0.75rem] text-muted-foreground">
-                    余额 {money(cashflowData.cash_in.balance_recharge_revenue)} · 订阅 {money(cashflowData.cash_in.subscription_revenue)}
+                    余额 {money(cashflowData.cash_in?.balance_recharge_revenue ?? 0)} · 订阅 {money(cashflowData.cash_in?.subscription_revenue ?? 0)}
                   </p>
                 ) : null}
               </div>
@@ -497,17 +505,17 @@ export default function AnalysisPage() {
                   <p
                     className="text-[0.75rem] text-muted-foreground"
                     title={
-                      cashflowData.channels.length > 0
-                        ? cashflowData.channels
+                      cashflowChannels.length > 0
+                        ? cashflowChannels
                             .map((ch) => `${ch.channel_name} ${money(ch.discounted_paid)}`)
                             .join(" · ")
                         : "当前区间暂无上游充值变动"
                     }
                   >
-                    上游充值 {money(cashflowData.cash_out.discounted_channel_recharge)}
+                    上游充值 {money(cashflowData.cash_out?.discounted_channel_recharge ?? 0)}
                     {discountSavings > 0.005 ? `（省 ${money(discountSavings)}）` : ""}
                     {" + 手动支出 "}
-                    {money(cashflowData.cash_out.external_purchase_cost)}
+                    {money(cashflowData.cash_out?.external_purchase_cost ?? 0)}
                   </p>
                 ) : null}
               </div>
@@ -523,7 +531,7 @@ export default function AnalysisPage() {
                 </p>
                 {cashflowData ? (
                   <p className="text-[0.75rem] text-muted-foreground">
-                    入账 {effectiveCashInOrders} 笔 · 充值 {cashflowData.cash_out.recharge_records} 笔
+                    入账 {effectiveCashInOrders} 笔 · 充值 {cashflowData.cash_out?.recharge_records ?? 0} 笔
                   </p>
                 ) : null}
               </div>
@@ -593,6 +601,8 @@ export default function AnalysisPage() {
                   ? `另有 ${historySnapshot?.pending_dates?.length ?? 0} 天待核对`
                   : `${historySnapshot?.range_label ?? "历史周期"}完整已结`
               }
+              title="点击前往历史日结核对"
+              onClick={() => navigate("/ledger")}
             />
             <KpiMetricCard
               label="客户收入"

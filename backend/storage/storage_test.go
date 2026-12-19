@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -556,12 +557,12 @@ func TestUpstreamAnnouncementsSyncDedupes(t *testing.T) {
 		t.Fatalf("new items = %d, want 1", len(newItems))
 	}
 
-	exists, err := announcements.Exists(1, "a")
+	count, err := announcements.CountByChannel(1)
 	if err != nil {
-		t.Fatalf("exists: %v", err)
+		t.Fatalf("count by channel: %v", err)
 	}
-	if !exists {
-		t.Fatal("expected announcement to exist")
+	if count != 1 {
+		t.Fatalf("count = %d, want 1", count)
 	}
 }
 
@@ -1152,5 +1153,144 @@ func TestCaptchaSpendStatsBatch(t *testing.T) {
 	}
 	if batch[2] == nil || batch[2].Samples != 1 || batch[3] == nil || batch[3].Samples != 0 {
 		t.Fatalf("unexpected batch stats: %+v", batch)
+	}
+}
+
+func TestAdaptiveDispatchSaveManyBatchUpsertPreservesCreatedAt(t *testing.T) {
+	db := openTestDB(t)
+	store := NewAdaptiveDispatchStates(db)
+	ctx := context.Background()
+
+	initialRows := make([]AdaptiveDispatchState, 0, 130)
+	for i := 1; i <= 130; i++ {
+		initialRows = append(initialRows, AdaptiveDispatchState{
+			AccountID:        int64(i),
+			AccountName:      fmt.Sprintf("Acc-%d", i),
+			Platform:         "openai",
+			State:            "healthy",
+			RecommendedState: "healthy",
+			BaselinePriority: 100,
+			ActualPriority:   100,
+			LongTTFTP90Ms:    1200,
+		})
+	}
+	if err := store.SaveMany(ctx, initialRows); err != nil {
+		t.Fatalf("initial SaveMany: %v", err)
+	}
+	loaded1, err := store.List(ctx)
+	if err != nil || len(loaded1) != 130 {
+		t.Fatalf("loaded1 len=%d err=%v, want 130", len(loaded1), err)
+	}
+	createdByID := make(map[int64]time.Time, len(loaded1))
+	updatedByID := make(map[int64]time.Time, len(loaded1))
+	for _, r := range loaded1 {
+		if r.CreatedAt.IsZero() || r.UpdatedAt.IsZero() {
+			t.Fatalf("account %d missing timestamps: created=%v updated=%v", r.AccountID, r.CreatedAt, r.UpdatedAt)
+		}
+		createdByID[r.AccountID] = r.CreatedAt
+		updatedByID[r.AccountID] = r.UpdatedAt
+	}
+
+	time.Sleep(15 * time.Millisecond)
+
+	// Simulate subsequent 30s adaptive loop where existing rows come from List()
+	// with non-zero CreatedAt/UpdatedAt (plus duplicate account_id safety).
+	updatedRows := make([]AdaptiveDispatchState, 0, 133)
+	for _, existing := range loaded1 {
+		row := existing
+		row.AccountName = fmt.Sprintf("Acc-Updated-%d", row.AccountID)
+		row.State = "observe"
+		row.RecommendedState = "observe"
+		row.ActualPriority = 300
+		row.LongTTFTP90Ms = 4500
+		updatedRows = append(updatedRows, row)
+	}
+	for i := 131; i <= 132; i++ {
+		updatedRows = append(updatedRows, AdaptiveDispatchState{
+			AccountID:        int64(i),
+			AccountName:      fmt.Sprintf("Acc-Updated-%d", i),
+			Platform:         "openai",
+			State:            "observe",
+			RecommendedState: "observe",
+			BaselinePriority: 100,
+			ActualPriority:   300,
+			LongTTFTP90Ms:    4500,
+		})
+	}
+	// Duplicate AccountID in same batch must dedupe cleanly (last write wins).
+	dup := updatedRows[0]
+	dup.LongTTFTP90Ms = 4600
+	updatedRows = append(updatedRows, dup)
+
+	if err := store.SaveMany(ctx, updatedRows); err != nil {
+		t.Fatalf("second SaveMany: %v", err)
+	}
+	loaded2, err := store.List(ctx)
+	if err != nil || len(loaded2) != 132 {
+		t.Fatalf("loaded2 len=%d err=%v, want 132", len(loaded2), err)
+	}
+	for _, r := range loaded2 {
+		wantP90 := int64(4500)
+		if r.AccountID == dup.AccountID {
+			wantP90 = 4600
+		}
+		if r.State != "observe" || r.ActualPriority != 300 || r.LongTTFTP90Ms != wantP90 {
+			t.Fatalf("account %d was not updated by batch upsert: %+v", r.AccountID, r)
+		}
+		if prevCreated, existed := createdByID[r.AccountID]; existed && !r.CreatedAt.Equal(prevCreated) {
+			t.Fatalf("account %d created_at overwritten: got %v, want %v", r.AccountID, r.CreatedAt, prevCreated)
+		}
+		if prevUpdated, existed := updatedByID[r.AccountID]; existed && !r.UpdatedAt.After(prevUpdated) {
+			t.Fatalf("account %d updated_at froze on batch upsert: got %v, prev %v", r.AccountID, r.UpdatedAt, prevUpdated)
+		}
+	}
+}
+
+func TestRunRetentionMaintenanceDeletesStringPKRateMonitorCache(t *testing.T) {
+	db := openTestDB(t)
+	now := time.Now().UTC()
+	stale := OHLaoRateMonitorCache{
+		CacheKey:    "stale-range-key",
+		RangeKey:    "7d",
+		RangeStart:  "2026-12-01",
+		RangeEnd:    "2026-12-07",
+		ChannelKey:  "all",
+		PayloadJSON: "{}",
+		CreatedAt:   now.AddDate(0, 0, -10),
+		UpdatedAt:   now.AddDate(0, 0, -10),
+	}
+	fresh := OHLaoRateMonitorCache{
+		CacheKey:    "fresh-range-key",
+		RangeKey:    "24h",
+		RangeStart:  "2026-12-19",
+		RangeEnd:    "2026-12-20",
+		ChannelKey:  "all",
+		PayloadJSON: "{}",
+		CreatedAt:   now.Add(-time.Hour),
+		UpdatedAt:   now.Add(-time.Hour),
+	}
+	if err := db.Create(&stale).Error; err != nil {
+		t.Fatalf("create stale cache: %v", err)
+	}
+	if err := db.Model(&OHLaoRateMonitorCache{}).Where("cache_key = ?", stale.CacheKey).UpdateColumn("updated_at", now.AddDate(0, 0, -10)).Error; err != nil {
+		t.Fatalf("backdate stale cache: %v", err)
+	}
+	if err := db.Create(&fresh).Error; err != nil {
+		t.Fatalf("create fresh cache: %v", err)
+	}
+
+	deleted, err := RunRetentionMaintenance(context.Background(), db, now)
+	if err != nil {
+		t.Fatalf("RunRetentionMaintenance error: %v", err)
+	}
+	if deleted["ohlao_rate_monitor_caches"] != 1 {
+		t.Fatalf("deleted ohlao_rate_monitor_caches = %d, want 1 (map=%v)", deleted["ohlao_rate_monitor_caches"], deleted)
+	}
+	var remaining []OHLaoRateMonitorCache
+	if err := db.Find(&remaining).Error; err != nil {
+		t.Fatalf("list remaining caches: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].CacheKey != fresh.CacheKey {
+		t.Fatalf("unexpected remaining caches: %+v", remaining)
 	}
 }

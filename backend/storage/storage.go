@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	sqliteDriver "github.com/glebarez/sqlite"
-	mysqlDriver "gorm.io/driver/mysql"
 	postgresDriver "gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -24,7 +24,6 @@ const (
 	// SQLite is retained only for offline migration and unit tests. Production
 	// deployments use PostgreSQL; the default is set in backend/config.
 	DBDriverSQLite   DBDriver = "sqlite"
-	DBDriverMySQL    DBDriver = "mysql"
 	DBDriverPostgres DBDriver = "postgres"
 )
 
@@ -48,13 +47,6 @@ func (c DBConfig) SQLitePath() string {
 	return "./data/upstream-ops.db"
 }
 
-func (c DBConfig) MySQLDSN() string {
-	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local",
-		c.User, c.Password, c.Host, c.Port, c.Name,
-	)
-}
-
 func (c DBConfig) PostgresDSN() string {
 	sslMode := strings.TrimSpace(c.SSLMode)
 	if sslMode == "" {
@@ -67,6 +59,7 @@ func (c DBConfig) PostgresDSN() string {
 		Path:   "/" + c.Name,
 		RawQuery: url.Values{
 			"sslmode":                             {sslMode},
+			"connect_timeout":                     {"5"},
 			"statement_timeout":                   {"30000"},
 			"idle_in_transaction_session_timeout": {"30000"},
 		}.Encode(),
@@ -105,8 +98,6 @@ func Open(cfg DBConfig) (*gorm.DB, error) {
 			return nil, fmt.Errorf("create sqlite dir: %w", err)
 		}
 		dialector = sqliteDriver.Open(path)
-	case DBDriverMySQL:
-		dialector = mysqlDriver.Open(cfg.MySQLDSN())
 	case DBDriverPostgres:
 		dialector = postgresDriver.Open(cfg.PostgresDSN())
 	default:
@@ -126,11 +117,19 @@ func Open(cfg DBConfig) (*gorm.DB, error) {
 
 	switch driver {
 	case DBDriverSQLite:
-		if err := db.Exec("PRAGMA journal_mode=WAL").Error; err != nil {
-			return nil, fmt.Errorf("set sqlite journal mode: %w", err)
-		}
-		if err := db.Exec("PRAGMA busy_timeout=5000").Error; err != nil {
-			return nil, fmt.Errorf("set sqlite busy timeout: %w", err)
+		for _, pragma := range []string{
+			"PRAGMA journal_mode=WAL",
+			"PRAGMA busy_timeout=5000",
+			"PRAGMA synchronous=NORMAL",
+			"PRAGMA cache_size=-16000",
+			"PRAGMA temp_store=MEMORY",
+			"PRAGMA foreign_keys=ON",
+			"PRAGMA wal_autocheckpoint=1000",
+			"PRAGMA auto_vacuum=INCREMENTAL",
+		} {
+			if err := db.Exec(pragma).Error; err != nil {
+				return nil, fmt.Errorf("set sqlite pragma (%s): %w", pragma, err)
+			}
 		}
 		sqlDB.SetMaxOpenConns(1)
 		sqlDB.SetMaxIdleConns(1)
@@ -161,9 +160,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&Channel{},
 		&OwnedSite{},
 		&UpstreamModel{},
-		&PlazaSnapshot{},
-		&PlazaChange{},
-		&PlazaSource{},
+		&UpstreamModelChange{},
 		&OwnedPoolAccountCost{},
 		&ProxyPool{},
 		&ProxyOutlet{},
@@ -208,15 +205,21 @@ func AutoMigrate(db *gorm.DB) error {
 		&SecurityPolicyRecord{},
 		&OHLaoAutopilotPolicyRecord{},
 		&OHLaoGroupSupplyContract{},
+		&OHLaoSupplyEntry{},
+		&NewAPISupplyContract{},
 		&OHLaoUpstreamKeySnapshot{},
 		&OHLaoAutopilotAction{},
 	); err != nil {
 		return err
 	}
-	if err := db.Model(&Channel{}).Where("discount_rate IS NULL OR discount_rate <= 0").Update("discount_rate", 1).Error; err != nil {
-		return err
+	// Replace the pre-instance global uniqueness constraint only after the
+	// composite index has been created successfully.
+	if db.Migrator().HasIndex(&Channel{}, "idx_channels_name") {
+		if err := db.Migrator().DropIndex(&Channel{}, "idx_channels_name"); err != nil {
+			return err
+		}
 	}
-	if err := migratePlazaHistory(db); err != nil {
+	if err := db.Model(&Channel{}).Where("discount_rate IS NULL OR discount_rate <= 0").Update("discount_rate", 1).Error; err != nil {
 		return err
 	}
 	return dropEmptyRetiredTable(db, "ohlao_channel_manual_costs")
@@ -234,6 +237,144 @@ func dropEmptyRetiredTable(db *gorm.DB, tableName string) error {
 		_ = db.Migrator().DropTable(tableName)
 	}
 	return nil
+}
+
+// BatchDeleteByID deletes matching rows in bounded chunks (default 2000) to avoid
+// holding long SQLite/Postgres locks or inflating WAL during daily retention runs.
+func BatchDeleteByID(db *gorm.DB, model any, where string, args ...any) (int64, error) {
+	return BatchDeleteByColumn[uint](db, model, "id", where, args...)
+}
+
+// BatchDeleteByColumn deletes matching rows in bounded chunks keyed by an explicit
+// single-column primary key (such as "id" or "cache_key").
+func BatchDeleteByColumn[K comparable](db *gorm.DB, model any, pkCol string, where string, args ...any) (int64, error) {
+	if db == nil {
+		return 0, nil
+	}
+	for i := 0; i < len(pkCol); i++ {
+		ch := pkCol[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
+			return 0, fmt.Errorf("invalid batch delete column %q", pkCol)
+		}
+	}
+	if pkCol == "" {
+		return 0, fmt.Errorf("empty batch delete column")
+	}
+	const batchSize = 2000
+	var total int64
+	orderExpr := pkCol + " asc"
+	inExpr := pkCol + " IN ?"
+	for {
+		var keys []K
+		q := db.Model(model).Where(where, args...).Order(orderExpr).Limit(batchSize)
+		if err := q.Pluck(pkCol, &keys).Error; err != nil {
+			return total, err
+		}
+		if len(keys) == 0 {
+			return total, nil
+		}
+		res := db.Where(inExpr, keys).Delete(model)
+		if res.Error != nil {
+			return total, res.Error
+		}
+		total += res.RowsAffected
+		if len(keys) < batchSize {
+			return total, nil
+		}
+	}
+}
+
+// RunRetentionMaintenance prunes unbounded operational tables (terminal autopilot actions,
+// auto-pricing events, stale rate monitor cache rows, daily account cost history, removed
+// key snapshots, and expired model plaza change logs) in batches and runs SQLite maintenance.
+func RunRetentionMaintenance(ctx context.Context, db *gorm.DB, now time.Time) (map[string]int64, error) {
+	deleted := map[string]int64{}
+	if db == nil {
+		return deleted, nil
+	}
+	gdb := db.WithContext(ctx)
+
+	type cleanupTask struct {
+		name     string
+		model    any
+		stringPK string
+		where    string
+		args     []any
+	}
+	tasks := []cleanupTask{
+		{
+			name:  "ohlao_autopilot_actions",
+			model: &OHLaoAutopilotAction{},
+			where: "status IN ? AND updated_at < ?",
+			args:  []any{[]string{"resolved", "expired", "dismissed", "rolled_back"}, now.AddDate(0, 0, -30)},
+		},
+		{
+			name:  "ohlao_auto_pricing_events",
+			model: &OHLaoAutoPricingEvent{},
+			where: "created_at < ?",
+			args:  []any{now.AddDate(0, 0, -90)},
+		},
+		{
+			name:     "ohlao_rate_monitor_caches",
+			model:    &OHLaoRateMonitorCache{},
+			stringPK: "cache_key",
+			where:    "updated_at < ?",
+			args:     []any{now.AddDate(0, 0, -7)},
+		},
+		{
+			name:  "ohlao_adaptive_account_cost_daily",
+			model: &OHLaoAdaptiveAccountCostDaily{},
+			where: "cost_date < ?",
+			args:  []any{now.AddDate(0, 0, -90).Format("2006-01-02")},
+		},
+		{
+			name:  "ohlao_upstream_key_snapshots_removed",
+			model: &OHLaoUpstreamKeySnapshot{},
+			where: "upstream_status = ? AND updated_at < ?",
+			args:  []any{-1, now.AddDate(0, 0, -30)},
+		},
+		{
+			name:  "upstream_model_changes",
+			model: &UpstreamModelChange{},
+			where: "detected_at < ?",
+			args:  []any{now.Add(-modelChangeLogRetention)},
+		},
+	}
+
+	var firstErr error
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			break
+		}
+		if !gdb.Migrator().HasTable(task.model) {
+			continue
+		}
+		var (
+			n   int64
+			err error
+		)
+		if task.stringPK != "" {
+			n, err = BatchDeleteByColumn[string](gdb, task.model, task.stringPK, task.where, task.args...)
+		} else {
+			n, err = BatchDeleteByID(gdb, task.model, task.where, task.args...)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", task.name, err)
+			}
+			continue
+		}
+		if n > 0 {
+			deleted[task.name] = n
+		}
+	}
+
+	if gdb.Dialector.Name() == "sqlite" && ctx.Err() == nil {
+		_ = gdb.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error
+		_ = gdb.Exec("PRAGMA incremental_vacuum(200)").Error
+		_ = gdb.Exec("PRAGMA optimize").Error
+	}
+	return deleted, firstErr
 }
 
 func dropDeletedAtColumns(db *gorm.DB) error {

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bejix/upstream-ops/backend/connector"
 )
 
 // CreateAccountRequest maps directly to Sub2API POST /api/v1/admin/accounts payload.
@@ -83,7 +85,10 @@ type httpAccountAdminClient struct {
 // NewAccountAdminClient builds a Sub2API HTTP Admin API client for account lifecycle writes.
 func NewAccountAdminClient(baseURL, adminAPIKey string, client *http.Client) AccountAdminClient {
 	if client == nil {
-		client = &http.Client{Timeout: 12 * time.Second}
+		client = &http.Client{
+			Timeout:   12 * time.Second,
+			Transport: connector.PooledTransport(),
+		}
 	}
 	return &httpAccountAdminClient{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
@@ -274,4 +279,28 @@ func extractAdminAPIErrorMessage(status int, raw []byte) string {
 		return trimmed
 	}
 	return strconv.Itoa(status)
+}
+
+// ImportStandby explicitly opts out of the normal default-group binding.
+// Never retry via CreateAccount: that endpoint can assign live traffic.
+func (c *httpAccountAdminClient) ImportStandby(ctx context.Context, req CreateAccountRequest, id string) error {
+	if WriteDisabled() {
+		return ErrWriteDisabled
+	}
+	if len(req.GroupIDs) > 0 || id == "" || req.Type != "apikey" {
+		return errors.New("invalid standby request")
+	}
+	body := map[string]any{"skip_default_group_bind": true, "assign_random_proxy": false, "group_ids": []int64{}, "data": map[string]any{"type": "sub2api-data", "version": 1, "exported_at": time.Now().UTC().Format(time.RFC3339), "proxies": []any{}, "accounts": []CreateAccountRequest{req}}}
+	var result struct {
+		Data struct {
+			Created int `json:"account_created"`
+		} `json:"data"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/admin/accounts/data", body, map[string]string{"Idempotency-Key": id}, &result); err != nil {
+		return err
+	}
+	if result.Data.Created != 1 {
+		return errors.New("standby import not confirmed")
+	}
+	return nil
 }

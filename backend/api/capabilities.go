@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -13,16 +14,20 @@ import (
 )
 
 type systemCapabilitiesResponse struct {
-	AppTitle             string           `json:"app_title"`
-	Version              string           `json:"version"`
-	DatabaseDriver       string           `json:"database_driver"`
-	AuthEnabled          bool             `json:"auth_enabled"`
-	Sub2APIConfigured    bool             `json:"sub2api_configured"`
-	Sub2APIConnected     bool             `json:"sub2api_connected"`
-	Sub2APIError         string           `json:"sub2api_error,omitempty"`
-	Sub2APIWriterMode    string           `json:"sub2api_writer_mode"`
-	RedisHotStateEnabled bool             `json:"redis_hot_state_enabled"`
-	Jobs                 []jobs.Heartbeat `json:"jobs"`
+	ShowInstanceOverview  bool             `json:"show_instance_overview"`
+	AppTitle              string           `json:"app_title"`
+	Version               string           `json:"version"`
+	DatabaseDriver        string           `json:"database_driver"`
+	AuthEnabled           bool             `json:"auth_enabled"`
+	Sub2APIConfigured     bool             `json:"sub2api_configured"`
+	Sub2APIConnected      bool             `json:"sub2api_connected"`
+	Sub2APIError          string           `json:"sub2api_error,omitempty"`
+	Sub2APIWriterMode     string           `json:"sub2api_writer_mode"`
+	NewAPIConfigured      bool             `json:"newapi_configured"`
+	NewAPIPrimarySiteID   uint             `json:"newapi_primary_site_id,omitempty"`
+	NewAPIPrimarySiteName string           `json:"newapi_primary_site_name,omitempty"`
+	RedisHotStateEnabled  bool             `json:"redis_hot_state_enabled"`
+	Jobs                  []jobs.Heartbeat `json:"jobs"`
 }
 
 func registerCapabilities(api *gin.RouterGroup, d *Deps) {
@@ -33,7 +38,7 @@ func registerCapabilities(api *gin.RouterGroup, d *Deps) {
 
 func buildSystemCapabilities(ctx context.Context, d *Deps) systemCapabilitiesResponse {
 	resp := systemCapabilitiesResponse{
-		AppTitle:             "OHLao Ops",
+		AppTitle:             "OPS",
 		Version:              global.VERSION,
 		DatabaseDriver:       "postgres",
 		Sub2APIWriterMode:    newSub2APIWriter().Mode(),
@@ -44,6 +49,7 @@ func buildSystemCapabilities(ctx context.Context, d *Deps) systemCapabilitiesRes
 	if d != nil {
 		if d.Runtime != nil {
 			if cfg, err := config.LoadRuntime(d.Runtime.ConfigPath()); err == nil {
+				resp.ShowInstanceOverview = cfg.App.ShowInstanceOverview
 				if title := strings.TrimSpace(cfg.App.Title); title != "" {
 					resp.AppTitle = title
 				}
@@ -61,6 +67,33 @@ func buildSystemCapabilities(ctx context.Context, d *Deps) systemCapabilitiesRes
 		if d.JobRunner != nil {
 			if hbs := d.JobRunner.Heartbeats(); len(hbs) > 0 {
 				resp.Jobs = hbs
+			}
+		}
+		if d.OwnedSites != nil {
+			if sites, err := d.OwnedSites.List(); err == nil {
+				hasEnvNewAPIDSN := strings.TrimSpace(os.Getenv("NEWAPI_DATABASE_DSN")) != ""
+				var fallbackSiteID uint
+				var fallbackSiteName string
+				for _, s := range sites {
+					if !activeNewAPISite(&s) {
+						continue
+					}
+					if s.CollectorSecretCipher != "" || hasEnvNewAPIDSN {
+						resp.NewAPIConfigured = true
+						resp.NewAPIPrimarySiteID = s.ID
+						resp.NewAPIPrimarySiteName = s.Name
+						break
+					}
+					if fallbackSiteID == 0 {
+						fallbackSiteID = s.ID
+						fallbackSiteName = s.Name
+					}
+				}
+				if !resp.NewAPIConfigured && fallbackSiteID > 0 {
+					resp.NewAPIConfigured = true
+					resp.NewAPIPrimarySiteID = fallbackSiteID
+					resp.NewAPIPrimarySiteName = fallbackSiteName
+				}
 			}
 		}
 	}

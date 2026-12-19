@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,8 @@ const (
 	// 只有开放 API + Bearer yz_ 密钥，能直接拿到型号清单（含单价）与钱包余额。
 	TypeWeixiang ChannelType = "weixiang"
 	TypeKunzai   ChannelType = "kunzai"
+	// TypeOllama Ollama Cloud 官方云余额接口（GET /api/balance + Bearer API Key）。
+	TypeOllama ChannelType = "ollama"
 )
 
 // Channel 已解密的渠道连接信息，由 channel 层负责构造。
@@ -107,10 +110,24 @@ type AuthSession struct {
 	ExpiresAt    time.Time
 }
 
+// BalanceDetail 保存连接器返回的结构化余额拆分（如 Ollama Cloud 的套餐余额、充值包余额与周期剩余百分比）。
+type BalanceDetail struct {
+	PurchasedUSD        *float64 `json:"purchased_usd,omitempty"`
+	IncludedUSD         *float64 `json:"included_usd,omitempty"`
+	AllowanceUSD        *float64 `json:"allowance_usd,omitempty"`
+	PeriodFrom          string   `json:"period_from,omitempty"`
+	PeriodUntil         string   `json:"period_until,omitempty"`
+	SessionRemainingPct *float64 `json:"session_remaining_pct,omitempty"`
+	SessionResetsAt     string   `json:"session_resets_at,omitempty"`
+	WeeklyRemainingPct  *float64 `json:"weekly_remaining_pct,omitempty"`
+	WeeklyResetsAt      string   `json:"weekly_resets_at,omitempty"`
+}
+
 // BalanceResult 一次余额采集结果。Balance 已经换算成显示单位（一般是 USD 等值）。
 type BalanceResult struct {
 	Balance        float64
 	TotalRecharged *float64
+	Detail         *BalanceDetail
 	SampledAt      time.Time
 }
 
@@ -138,6 +155,8 @@ type CostRangeResult struct {
 // UsageRecord is an immutable upstream usage-log observation. It is persisted
 // locally at the daily capture boundary and never overwritten by a recheck.
 type UsageRecord struct {
+	RequestID  string // Never the billing row ID.
+	Model      string
 	UpstreamID int64
 	APIKeyID   int64
 	ActualCost float64
@@ -331,39 +350,41 @@ type APIKeyGroup struct {
 }
 
 type APIKey struct {
-	ID                 int64      `json:"id"`
-	Key                string     `json:"key"`
-	KeyMasked          string     `json:"key_masked,omitempty"`
-	KeyPrefix          string     `json:"key_prefix,omitempty"`
-	Name               string     `json:"name"`
-	Status             string     `json:"status"`
-	Group              string     `json:"group,omitempty"`
-	GroupName          string     `json:"group_name,omitempty"`
-	GroupDescription   string     `json:"group_description,omitempty"`
-	GroupRatio         float64    `json:"group_ratio"`
-	GroupRateVerified  bool       `json:"group_rate_verified"`
-	GroupMaxRatio      float64    `json:"group_max_ratio"`
-	GroupID            *int64     `json:"group_id,omitempty"`
-	Quota              float64    `json:"quota"`
-	QuotaUsed          float64    `json:"quota_used"`
-	UnlimitedQuota     bool       `json:"unlimited_quota"`
-	ExpiredTime        int64      `json:"expired_time"`
-	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
-	CreatedAt          *time.Time `json:"created_at,omitempty"`
-	UpdatedAt          *time.Time `json:"updated_at,omitempty"`
-	LastUsedAt         *time.Time `json:"last_used_at,omitempty"`
-	AllowIPs           string     `json:"allow_ips,omitempty"`
-	IPWhitelist        []string   `json:"ip_whitelist,omitempty"`
-	IPBlacklist        []string   `json:"ip_blacklist,omitempty"`
-	ModelLimitsEnabled bool       `json:"model_limits_enabled"`
-	ModelLimits        string     `json:"model_limits,omitempty"`
-	CrossGroupRetry    bool       `json:"cross_group_retry"`
-	RateLimit5h        float64    `json:"rate_limit_5h"`
-	RateLimit1d        float64    `json:"rate_limit_1d"`
-	RateLimit7d        float64    `json:"rate_limit_7d"`
-	Usage5h            float64    `json:"usage_5h"`
-	Usage1d            float64    `json:"usage_1d"`
-	Usage7d            float64    `json:"usage_7d"`
+	GroupFallbackEnabled bool       `json:"group_fallback_enabled,omitempty"`
+	FallbackGroupIDs     []int64    `json:"fallback_group_ids,omitempty"`
+	ID                   int64      `json:"id"`
+	Key                  string     `json:"key"`
+	KeyMasked            string     `json:"key_masked,omitempty"`
+	KeyPrefix            string     `json:"key_prefix,omitempty"`
+	Name                 string     `json:"name"`
+	Status               string     `json:"status"`
+	Group                string     `json:"group,omitempty"`
+	GroupName            string     `json:"group_name,omitempty"`
+	GroupDescription     string     `json:"group_description,omitempty"`
+	GroupRatio           float64    `json:"group_ratio"`
+	GroupRateVerified    bool       `json:"group_rate_verified"`
+	GroupMaxRatio        float64    `json:"group_max_ratio"`
+	GroupID              *int64     `json:"group_id,omitempty"`
+	Quota                float64    `json:"quota"`
+	QuotaUsed            float64    `json:"quota_used"`
+	UnlimitedQuota       bool       `json:"unlimited_quota"`
+	ExpiredTime          int64      `json:"expired_time"`
+	ExpiresAt            *time.Time `json:"expires_at,omitempty"`
+	CreatedAt            *time.Time `json:"created_at,omitempty"`
+	UpdatedAt            *time.Time `json:"updated_at,omitempty"`
+	LastUsedAt           *time.Time `json:"last_used_at,omitempty"`
+	AllowIPs             string     `json:"allow_ips,omitempty"`
+	IPWhitelist          []string   `json:"ip_whitelist,omitempty"`
+	IPBlacklist          []string   `json:"ip_blacklist,omitempty"`
+	ModelLimitsEnabled   bool       `json:"model_limits_enabled"`
+	ModelLimits          string     `json:"model_limits,omitempty"`
+	CrossGroupRetry      bool       `json:"cross_group_retry"`
+	RateLimit5h          float64    `json:"rate_limit_5h"`
+	RateLimit1d          float64    `json:"rate_limit_1d"`
+	RateLimit7d          float64    `json:"rate_limit_7d"`
+	Usage5h              float64    `json:"usage_5h"`
+	Usage1d              float64    `json:"usage_1d"`
+	Usage7d              float64    `json:"usage_7d"`
 }
 
 type APIKeyCreateRequest struct {
@@ -570,6 +591,7 @@ func PooledTransport() *http.Transport {
 		t.IdleConnTimeout = 90 * time.Second
 		t.MaxIdleConns = 64
 		t.MaxIdleConnsPerHost = 12
+		t.MaxConnsPerHost = 16
 		pooledTransport = t
 	})
 	return pooledTransport
@@ -578,4 +600,113 @@ func PooledTransport() *http.Transport {
 // ClonePooledTransport returns a fresh transport copy safe for per-instance proxy configuration.
 func ClonePooledTransport() *http.Transport {
 	return PooledTransport().Clone()
+}
+
+type cachedProxyTransport struct {
+	transport *http.Transport
+	lastUsed  time.Time
+}
+
+var (
+	proxyTransportMu    sync.Mutex
+	proxyTransportCache = map[string]*cachedProxyTransport{}
+)
+
+const maxCachedProxyTransports = 32
+
+// PooledProxyTransport returns a connection-pooled *http.Transport bound to proxyURL,
+// reusing idle TCP/TLS connections across requests with LRU eviction and cleanup.
+func PooledProxyTransport(proxyURL string) *http.Transport {
+	raw := strings.TrimSpace(proxyURL)
+	if raw == "" {
+		return PooledTransport()
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return PooledTransport()
+	}
+
+	now := time.Now()
+	proxyTransportMu.Lock()
+	defer proxyTransportMu.Unlock()
+	if entry, ok := proxyTransportCache[raw]; ok {
+		entry.lastUsed = now
+		return entry.transport
+	}
+	if len(proxyTransportCache) >= maxCachedProxyTransports {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range proxyTransportCache {
+			if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			if evicted := proxyTransportCache[oldestKey]; evicted != nil && evicted.transport != nil {
+				evicted.transport.CloseIdleConnections()
+			}
+			delete(proxyTransportCache, oldestKey)
+		}
+	}
+	t := PooledTransport().Clone()
+	t.Proxy = http.ProxyURL(parsed)
+	proxyTransportCache[raw] = &cachedProxyTransport{
+		transport: t,
+		lastUsed:  now,
+	}
+	return t
+}
+
+const maxConcurrentPerUpstreamHost = 3
+
+var (
+	hostSlotMu  sync.Mutex
+	hostSlotSem = map[string]chan struct{}{}
+)
+
+// AcquireHostSlot bounds concurrent in-flight requests to the same upstream host
+// so parallel sampling/sync jobs do not burst a single upstream into 429 rate limits.
+func AcquireHostSlot(ctx context.Context, rawURL string) (func(), error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return func() {}, nil
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	hostSlotMu.Lock()
+	sem := hostSlotSem[host]
+	if sem == nil {
+		sem = make(chan struct{}, maxConcurrentPerUpstreamHost)
+		hostSlotSem[host] = sem
+	}
+	hostSlotMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-sem })
+		}, nil
+	case <-ctx.Done():
+		return func() {}, ctx.Err()
+	}
+}
+
+// SleepWithContext waits up to wait respecting ctx deadline and cancellation.
+// Returns false if remaining context deadline is insufficient or context cancelled.
+func SleepWithContext(ctx context.Context, wait time.Duration) bool {
+	if wait <= 0 {
+		return ctx.Err() == nil
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait+500*time.Millisecond {
+		return false
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }

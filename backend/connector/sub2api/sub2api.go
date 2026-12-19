@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -41,8 +42,7 @@ func (c *Client) SetProxy(proxyURL string) {
 	if strings.TrimSpace(proxyURL) == "" {
 		return
 	}
-	c.http.SetTransport(connector.ClonePooledTransport())
-	c.http.SetProxy(proxyURL)
+	c.http.SetTransport(connector.PooledProxyTransport(proxyURL))
 }
 
 func (c *Client) SetHTTPConfig(cfg connector.HTTPConfig) {
@@ -375,7 +375,7 @@ func (c *Client) GetUsageRecordsForRange(ctx context.Context, ch *connector.Chan
 	records := make([]connector.UsageRecord, 0, len(audit))
 	for _, record := range audit {
 		records = append(records, connector.UsageRecord{
-			UpstreamID: record.ID,
+			UpstreamID: record.ID, RequestID: record.RequestID, Model: record.Model,
 			APIKeyID:   record.APIKeyID,
 			ActualCost: record.ActualCost,
 			Cost:       record.ActualCost * connector.RechargeCostFactor(multiplier, ch.RechargeMultiplierMode),
@@ -388,6 +388,8 @@ func (c *Client) GetUsageRecordsForRange(ctx context.Context, ch *connector.Chan
 const sub2UsagePageSize = 1000
 
 type sub2UsageRecord struct {
+	RequestID  string    `json:"request_id"`
+	Model      string    `json:"model"`
 	ID         int64     `json:"id"`
 	ActualCost float64   `json:"actual_cost"`
 	APIKeyID   int64     `json:"api_key_id"`
@@ -453,7 +455,7 @@ func (c *Client) SampleRecentKeyUsage(ctx context.Context, ch *connector.Channel
 				continue
 			}
 			records = append(records, connector.UsageRecord{
-				UpstreamID: record.ID,
+				UpstreamID: record.ID, RequestID: record.RequestID, Model: record.Model,
 				APIKeyID:   record.APIKeyID,
 				ActualCost: record.ActualCost,
 				Cost:       record.ActualCost * connector.RechargeCostFactor(multiplier, ch.RechargeMultiplierMode),
@@ -484,7 +486,7 @@ func (c *Client) CollectUsageRecordsForRange(ctx context.Context, ch *connector.
 	_, err := c.walkSub2UsageRecords(ctx, ch, session, nil, start, end, func(page []sub2UsageRecord) error {
 		records := make([]connector.UsageRecord, 0, len(page))
 		for _, record := range page {
-			records = append(records, connector.UsageRecord{UpstreamID: record.ID, APIKeyID: record.APIKeyID, CreatedAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: record.ActualCost * connector.RechargeCostFactor(multiplier, ch.RechargeMultiplierMode)})
+			records = append(records, connector.UsageRecord{UpstreamID: record.ID, RequestID: record.RequestID, Model: record.Model, APIKeyID: record.APIKeyID, CreatedAt: record.CreatedAt, ActualCost: record.ActualCost, Cost: record.ActualCost * connector.RechargeCostFactor(multiplier, ch.RechargeMultiplierMode)})
 		}
 		return consume(records)
 	})
@@ -686,9 +688,31 @@ func inclusiveRangeEndDate(start, end time.Time) string {
 	return end.Format("2006-01-02")
 }
 
+type cachedSub2CheckoutMultiplier struct {
+	value     float64
+	expiresAt time.Time
+}
+
+var (
+	sub2CheckoutMultiplierMu    sync.RWMutex
+	sub2CheckoutMultiplierCache = map[string]cachedSub2CheckoutMultiplier{}
+)
+
+const sub2CheckoutMultiplierTTL = 10 * time.Minute
+
 func (c *Client) rechargeMultiplier(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) *float64 {
 	if ch.RechargeMultiplier != nil && *ch.RechargeMultiplier > 0 {
 		return ch.RechargeMultiplier
+	}
+	siteKey := strings.ToLower(strings.TrimRight(strings.TrimSpace(ch.SiteURL), "/"))
+	if siteKey != "" {
+		sub2CheckoutMultiplierMu.RLock()
+		cached, ok := sub2CheckoutMultiplierCache[siteKey]
+		sub2CheckoutMultiplierMu.RUnlock()
+		if ok && time.Now().Before(cached.expiresAt) && cached.value > 0 {
+			v := cached.value
+			return &v
+		}
 	}
 	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/payment/checkout-info", session)
 	if err != nil {
@@ -699,6 +723,14 @@ func (c *Client) rechargeMultiplier(ctx context.Context, ch *connector.Channel, 
 	}
 	if err := json.Unmarshal(body, &raw); err != nil || raw.BalanceRechargeMultiplier <= 0 {
 		return nil
+	}
+	if siteKey != "" {
+		sub2CheckoutMultiplierMu.Lock()
+		sub2CheckoutMultiplierCache[siteKey] = cachedSub2CheckoutMultiplier{
+			value:     raw.BalanceRechargeMultiplier,
+			expiresAt: time.Now().Add(sub2CheckoutMultiplierTTL),
+		}
+		sub2CheckoutMultiplierMu.Unlock()
 	}
 	return &raw.BalanceRechargeMultiplier
 }
@@ -796,6 +828,9 @@ func (c *Client) GetAnnouncements(ctx context.Context, ch *connector.Channel, se
 	}
 	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/announcements", session)
 	if err != nil {
+		if connector.IsUnsupportedError(err) {
+			return []connector.AnnouncementResult{}, nil
+		}
 		return nil, fmt.Errorf("sub2api announcements: %w", err)
 	}
 	var raw []struct {
@@ -1430,11 +1465,10 @@ func (c *Client) RevealAPIKey(ctx context.Context, ch *connector.Channel, sessio
 }
 
 var sub2RateLimitBackoffs = []time.Duration{
-	10 * time.Second,
-	20 * time.Second,
+	3 * time.Second,
+	8 * time.Second,
+	18 * time.Second,
 	35 * time.Second,
-	62 * time.Second,
-	62 * time.Second,
 }
 
 func parseSub2RetryAfter(header string, fallback time.Duration) time.Duration {
@@ -1463,31 +1497,40 @@ func parseSub2RetryAfter(header string, fallback time.Duration) time.Duration {
 
 func (c *Client) getJSON(ctx context.Context, url string, session *connector.AuthSession) ([]byte, error) {
 	maxAttempts := len(sub2RateLimitBackoffs) + 1
+	transientRetried := false
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		release, slotErr := connector.AcquireHostSlot(ctx, url)
+		if slotErr != nil {
+			return nil, slotErr
+		}
 		req := c.http.R().SetContext(ctx)
 		if session != nil && session.AccessToken != "" {
 			req.SetHeader("Authorization", "Bearer "+session.AccessToken)
 		}
 		resp, err := req.Get(url)
+		release()
 		if err != nil {
+			if !transientRetried && connector.IsTransientError(err) && connector.SleepWithContext(ctx, 1*time.Second) {
+				transientRetried = true
+				continue
+			}
 			return nil, err
 		}
 		if resp.StatusCode() == http.StatusTooManyRequests && attempt < len(sub2RateLimitBackoffs) {
 			wait := parseSub2RetryAfter(resp.Header().Get("Retry-After"), sub2RateLimitBackoffs[attempt])
-			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait+time.Second {
-				return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-timer.C:
+			if !connector.SleepWithContext(ctx, wait) {
+				return nil, connector.HTTPStatusErrorWithHeaders(resp.StatusCode(), resp.Body(), resp.Header())
 			}
 			continue
 		}
+		if !transientRetried && (resp.StatusCode() == http.StatusBadGateway || resp.StatusCode() == http.StatusServiceUnavailable || resp.StatusCode() == http.StatusGatewayTimeout) {
+			if connector.SleepWithContext(ctx, 1*time.Second) {
+				transientRetried = true
+				continue
+			}
+		}
 		if resp.IsError() {
-			return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
+			return nil, connector.HTTPStatusErrorWithHeaders(resp.StatusCode(), resp.Body(), resp.Header())
 		}
 		var wrapped sub2Resp
 		if err := json.Unmarshal(resp.Body(), &wrapped); err != nil {
@@ -1571,20 +1614,46 @@ func (c *Client) fetchAPIKeyUsage(ctx context.Context, ch *connector.Channel, se
 }
 
 func (c *Client) getPlainJSON(ctx context.Context, url string, session *connector.AuthSession) ([]byte, error) {
-	req := c.http.R().SetContext(ctx)
-	if session != nil && strings.TrimSpace(session.APIKey) != "" {
-		req.SetHeader("Authorization", "Bearer "+strings.TrimSpace(session.APIKey))
-	} else if session != nil && strings.TrimSpace(session.AccessToken) != "" {
-		req.SetHeader("Authorization", "Bearer "+strings.TrimSpace(session.AccessToken))
+	transientRetried := false
+	for attempt := 0; attempt < 3; attempt++ {
+		release, slotErr := connector.AcquireHostSlot(ctx, url)
+		if slotErr != nil {
+			return nil, slotErr
+		}
+		req := c.http.R().SetContext(ctx)
+		if session != nil && strings.TrimSpace(session.APIKey) != "" {
+			req.SetHeader("Authorization", "Bearer "+strings.TrimSpace(session.APIKey))
+		} else if session != nil && strings.TrimSpace(session.AccessToken) != "" {
+			req.SetHeader("Authorization", "Bearer "+strings.TrimSpace(session.AccessToken))
+		}
+		resp, err := req.Get(url)
+		release()
+		if err != nil {
+			if !transientRetried && connector.IsTransientError(err) && connector.SleepWithContext(ctx, 1*time.Second) {
+				transientRetried = true
+				continue
+			}
+			return nil, err
+		}
+		if resp.StatusCode() == http.StatusTooManyRequests && attempt < 2 {
+			wait := parseSub2RetryAfter(resp.Header().Get("Retry-After"), sub2RateLimitBackoffs[attempt])
+			if !connector.SleepWithContext(ctx, wait) {
+				return nil, connector.HTTPStatusErrorWithHeaders(resp.StatusCode(), resp.Body(), resp.Header())
+			}
+			continue
+		}
+		if !transientRetried && (resp.StatusCode() == http.StatusBadGateway || resp.StatusCode() == http.StatusServiceUnavailable || resp.StatusCode() == http.StatusGatewayTimeout) {
+			if connector.SleepWithContext(ctx, 1*time.Second) {
+				transientRetried = true
+				continue
+			}
+		}
+		if resp.IsError() {
+			return nil, connector.HTTPStatusErrorWithHeaders(resp.StatusCode(), resp.Body(), resp.Header())
+		}
+		return resp.Body(), nil
 	}
-	resp, err := req.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	if resp.IsError() {
-		return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
-	}
-	return resp.Body(), nil
+	return nil, errors.New("sub2api plain request exhausted retries")
 }
 
 type sub2MethodLimit struct {
@@ -1995,14 +2064,16 @@ func round2(v float64) float64 {
 }
 
 type sub2APIKey struct {
-	ID              int64  `json:"id"`
-	Key             string `json:"key"`
-	KeyMasked       string `json:"key_masked"`
-	KeyPrefix       string `json:"key_prefix"`
-	HasSealedSecret bool   `json:"has_sealed_secret"`
-	Name            string `json:"name"`
-	GroupID         *int64 `json:"group_id"`
-	Group           *struct {
+	GroupFallbackEnabled bool    `json:"group_fallback_enabled,omitempty"`
+	FallbackGroupIDs     []int64 `json:"fallback_group_ids,omitempty"`
+	ID                   int64   `json:"id"`
+	Key                  string  `json:"key"`
+	KeyMasked            string  `json:"key_masked"`
+	KeyPrefix            string  `json:"key_prefix"`
+	HasSealedSecret      bool    `json:"has_sealed_secret"`
+	Name                 string  `json:"name"`
+	GroupID              *int64  `json:"group_id"`
+	Group                *struct {
 		ID             int64   `json:"id"`
 		Name           string  `json:"name"`
 		Description    string  `json:"description"`
@@ -2027,6 +2098,7 @@ type sub2APIKey struct {
 
 func (k sub2APIKey) toConnector() connector.APIKey {
 	out := connector.APIKey{
+		GroupFallbackEnabled: k.GroupFallbackEnabled, FallbackGroupIDs: k.FallbackGroupIDs,
 		ID:          k.ID,
 		Key:         k.Key,
 		KeyMasked:   strings.TrimSpace(k.KeyMasked),
