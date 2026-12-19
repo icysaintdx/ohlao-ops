@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Boxes, Download, RefreshCw, Tags } from "lucide-react"
+import { Boxes, Calculator, Download, RefreshCw, Tags } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -11,9 +11,11 @@ import { KpiMetricCard } from "@/components/ui/kpi-metric-card"
 import { PageHeader } from "@/components/ui/page-header"
 import { SearchInput } from "@/components/ui/search-input"
 import { ErrorAlert } from "@/components/ui/state-feedback"
+import { VideoTokenCalculatorDialog } from "@/components/model-plaza/video-token-calculator-dialog"
 import { apiFetch } from "@/lib/api"
 import { useChannels } from "@/lib/queries"
 import { cn } from "@/lib/utils"
+import type { VideoPricingSource } from "@/lib/video-token-pricing"
 import { ModelPlazaChanges } from "./model-plaza-changes"
 
 type UpstreamModelRow = {
@@ -323,13 +325,34 @@ function formulaLine(row: UpstreamModelRow): string {
   return ""
 }
 
-function PriceCell({ row }: { row: UpstreamModelRow }) {
+function calculatorSourceOf(row: UpstreamModelRow): VideoPricingSource {
+  return {
+    id: row.ID,
+    channelName: row.ChannelName,
+    groupName: row.GroupName,
+    modelName: row.ModelName,
+    description: row.Description,
+    modelRatio: row.ModelRatio,
+    pricingJson: row.PricingJSON,
+    rawJson: row.RawJSON,
+  }
+}
+
+function PriceCell({
+  row,
+  onOpenCalculator,
+}: {
+  row: UpstreamModelRow
+  onOpenCalculator: (row: UpstreamModelRow) => void
+}) {
   if (row.Platform === "kunzai") return <span className="text-muted-foreground">未提供价格</span>
   const direct = directPriceLines(row)
   const formula = formulaLine(row)
   if (!direct.length && !formula) {
     return <td className="px-3 py-2 align-top text-muted-foreground">-</td>
   }
+  const canConvertToSecond =
+    row.Category === "video" && row.ModelRatio > 0 && row.Platform !== "kunzai"
   return (
     <td className="min-w-[250px] px-3 py-2 align-top">
       <div className="space-y-1">
@@ -341,6 +364,16 @@ function PriceCell({ row }: { row: UpstreamModelRow }) {
           </div>
         ) : null}
         {formula ? <div className="break-all text-xs text-muted-foreground">{formula}</div> : null}
+        {canConvertToSecond ? (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+            onClick={() => onOpenCalculator(row)}
+          >
+            <Calculator className="h-3.5 w-3.5" />
+            换算按秒价
+          </button>
+        ) : null}
       </div>
     </td>
   )
@@ -366,6 +399,16 @@ export function ModelPlazaPage() {
   const [syncing, setSyncing] = useState(false)
   const [revision, setRevision] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  const [calculatorOpen, setCalculatorOpen] = useState(false)
+  const [calculatorRow, setCalculatorRow] = useState<UpstreamModelRow | null>(null)
+  const calculatorSource = useMemo(
+    () => (calculatorRow ? calculatorSourceOf(calculatorRow) : null),
+    [calculatorRow],
+  )
+  const openCalculator = useCallback((row?: UpstreamModelRow) => {
+    setCalculatorRow(row ?? null)
+    setCalculatorOpen(true)
+  }, [])
 
   const loadGroups = useCallback(async () => {
     const query = channelID ? `?channel_id=${channelID}` : ""
@@ -474,6 +517,10 @@ export function ModelPlazaPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <ModelPlazaChanges key={channelID} channelID={channelID} channels={channels.data ?? []} revision={revision} />
+            <Button variant="outline" size="sm" onClick={() => openCalculator()}>
+              <Calculator className="h-4 w-4" />
+              Token 转秒价
+            </Button>
             <Button variant="outline" size="sm" onClick={() => void refresh()}>
               <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
               刷新
@@ -633,7 +680,7 @@ export function ModelPlazaPage() {
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">{row.Vendor || "—"}</td>
                     <td className="px-3 py-2 whitespace-nowrap">{billingLabel(row)}</td>
-                    <PriceCell row={row} />
+                    <PriceCell row={row} onOpenCalculator={openCalculator} />
                     <td className="max-w-[380px] px-3 py-2 text-xs text-muted-foreground">
                       <span className="line-clamp-2" title={row.Description}>
                         {row.Description || "—"}
@@ -667,6 +714,12 @@ export function ModelPlazaPage() {
           </div>
         </CardContent>
       </Card>
+
+      <VideoTokenCalculatorDialog
+        open={calculatorOpen}
+        onOpenChange={setCalculatorOpen}
+        source={calculatorSource}
+      />
     </div>
   )
 }
