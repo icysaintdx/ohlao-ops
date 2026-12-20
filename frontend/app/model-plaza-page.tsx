@@ -37,7 +37,6 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { EmptyState, ErrorAlert, PageLoading } from "@/components/ui/state-feedback"
-import { VideoTokenCalculatorDialog } from "@/components/model-plaza/video-token-calculator-dialog"
 import {
   MediaPricingCalculatorDialog,
   type MediaPricingSource,
@@ -67,7 +66,6 @@ import { usePageCommands, type PageContextCommand } from "@/lib/page-context-act
 import { useOptionalOpsWorkspace } from "@/lib/ops-workspace-context"
 import { useChannels } from "@/lib/queries"
 import { cn } from "@/lib/utils"
-import type { VideoPricingSource } from "@/lib/video-token-pricing"
 
 const ALL_VALUE = "__all__"
 
