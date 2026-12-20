@@ -24,7 +24,18 @@ app_dir=/opt/ohlao-ops
 if printenv OPS_APP_DIR >/dev/null 2>&1; then
   app_dir="$(printenv OPS_APP_DIR)"
 fi
-compose_file="$app_dir/docker-compose.ohlao.yml"
+if [ -n "${OPS_COMPOSE_FILE:-}" ]; then
+  compose_file="$OPS_COMPOSE_FILE"
+elif [ -f "$app_dir/docker-compose.ohlao.yml" ]; then
+  compose_file="$app_dir/docker-compose.ohlao.yml"
+elif [ -f "$app_dir/docker-compose.yml" ]; then
+  compose_file="$app_dir/docker-compose.yml"
+elif [ -f "$app_dir/compose.yml" ]; then
+  compose_file="$app_dir/compose.yml"
+else
+  compose_file="$app_dir/docker-compose.ohlao.yml"
+fi
+compose_basename="$(basename "$compose_file")"
 backup_root="$app_dir/backups"
 container="ohlao-ops"
 env_file="$app_dir/.env"
@@ -65,19 +76,47 @@ backup_dir="$backup_root/$timestamp-pre-release-$release_tag"
 mkdir -p "$backup_dir"
 
 # Use the running application's endpoint, including its effective credentials.
-# pg_dump takes a consistent PostgreSQL snapshot; rollback never restores it
+# pg_dump/sqlite backup takes a pre-release snapshot; rollback never restores it
 # automatically because that would overwrite writes committed during deployment.
-docker exec "$container" sh -ec '
-  test "$DATABASE_DRIVER" = postgres
-  export PGHOST="$DATABASE_HOST" PGPORT="$DATABASE_PORT"
-  export PGUSER="$DATABASE_USER" PGPASSWORD="$DATABASE_PASSWORD"
-  export PGDATABASE="$DATABASE_NAME" PGSSLMODE="${DATABASE_SSLMODE:-disable}"
-  exec pg_dump --format=custom --no-owner --no-privileges
-' > "$backup_dir/ohlao-ops.dump"
-test -s "$backup_dir/ohlao-ops.dump"
-docker exec -i "$container" pg_restore --list < "$backup_dir/ohlao-ops.dump" > "$backup_dir/pg-restore-list.txt"
+db_driver="$(docker exec "$container" sh -ec 'printf "%s" "${DATABASE_DRIVER:-postgres}"' | tr '[:upper:]' '[:lower:]')"
+db_driver="${db_driver:-postgres}"
+case "$db_driver" in
+  postgres)
+    docker exec "$container" sh -ec '
+      test "${DATABASE_DRIVER:-postgres}" = postgres
+      export PGHOST="$DATABASE_HOST" PGPORT="$DATABASE_PORT"
+      export PGUSER="$DATABASE_USER" PGPASSWORD="$DATABASE_PASSWORD"
+      export PGDATABASE="$DATABASE_NAME" PGSSLMODE="${DATABASE_SSLMODE:-disable}"
+      exec pg_dump --format=custom --no-owner --no-privileges
+    ' > "$backup_dir/ohlao-ops.dump"
+    test -s "$backup_dir/ohlao-ops.dump"
+    docker exec -i "$container" pg_restore --list < "$backup_dir/ohlao-ops.dump" > "$backup_dir/pg-restore-list.txt"
+    ;;
+  sqlite)
+    docker exec "$container" sh -ec '
+      db_path="${DATABASE_PATH:-./data/upstream-ops.db}"
+      if [ ! -f "$db_path" ] && [ -f /app/data/ohlao-ops.db ]; then
+        db_path=/app/data/ohlao-ops.db
+      fi
+      test -f "$db_path"
+      if command -v sqlite3 >/dev/null 2>&1; then
+        tmp_db="$(mktemp)"
+        trap "rm -f \"$tmp_db\"" EXIT
+        sqlite3 "$db_path" ".backup \"$tmp_db\""
+        cat "$tmp_db"
+      else
+        cat "$db_path"
+      fi
+    ' > "$backup_dir/ohlao-ops.db"
+    test -s "$backup_dir/ohlao-ops.db"
+    ;;
+  *)
+    echo "unsupported DATABASE_DRIVER: $db_driver" >&2
+    exit 1
+    ;;
+esac
 
-cp -p "$compose_file" "$backup_dir/docker-compose.ohlao.yml"
+cp -p "$compose_file" "$backup_dir/$compose_basename"
 cp -p "$env_file" "$backup_dir/.env"
 if [ -f "$app_dir/data/config.yaml" ]; then
   cp -p "$app_dir/data/config.yaml" "$backup_dir/config.yaml"
@@ -91,7 +130,7 @@ rollback() {
   trap - EXIT
   set +e
   echo "deployment failed; restoring $backup_dir" >&2
-  if cp -p "$backup_dir/docker-compose.ohlao.yml" "$compose_file" &&
+  if cp -p "$backup_dir/$compose_basename" "$compose_file" &&
     docker compose --project-directory "$app_dir" -f "$compose_file" up -d --no-deps app &&
     wait_for_health &&
     [ "$(docker inspect -f '{{.Config.Image}}' "$container")" = "$previous_image" ]; then

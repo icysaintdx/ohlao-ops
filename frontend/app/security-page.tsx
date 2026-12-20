@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import { RefreshCw, Send, ShieldCheck, SlidersHorizontal } from "lucide-react"
 import { Link } from "react-router-dom"
@@ -8,11 +8,15 @@ import { Button } from "@/components/ui/button"
 import { AutoRefreshCountdown } from "@/components/ui/countdown-timer"
 import { PageHeader } from "@/components/ui/page-header"
 import { Segmented } from "@/components/ui/segmented"
+import { Skeleton } from "@/components/ui/skeleton"
+import { ErrorAlert } from "@/components/ui/state-feedback"
 import { InstanceDataNotice } from "@/components/monitor/instance-data-notice"
 import { apiFetch } from "@/lib/api"
 import { splitLines } from "@/lib/form-parsers"
 import { useOpsWorkspace } from "@/lib/ops-workspace-context"
+import { usePageCommands, type PageContextCommand } from "@/lib/page-context-actions"
 import { useOHLaoSecurityOverview } from "@/lib/queries"
+import { toastWithUndo } from "@/lib/undo-stack"
 import { useManualRefresh } from "@/lib/use-manual-refresh"
 import { cn } from "@/lib/utils"
 import type {
@@ -85,6 +89,49 @@ export default function SecurityPage() {
     })
   }, [allGlossary, glossaryCategory, glossarySearch])
 
+  const triggerScanRef = useRef<(pushNotify: boolean) => Promise<void>>(async () => {})
+  const securityPageCommands = useMemo<PageContextCommand[]>(
+    () =>
+      isMainInstance
+        ? [
+            {
+              id: "security-scan-now",
+              title: "立即执行实时安全扫描",
+              subtitle: "按当前时间窗口重扫 8 维安全雷达与可疑 IP",
+              keywords: "security scan 扫描 安全 雷达 威胁",
+              icon: RefreshCw,
+              action: () => void triggerScanRef.current(false),
+            },
+            {
+              id: "security-scan-notify",
+              title: "执行安全扫描并推送高危告警",
+              subtitle: "扫描同时将高危异常推送到已配置通知渠道",
+              keywords: "security notify alert 告警 推送 报警",
+              icon: Send,
+              action: () => void triggerScanRef.current(true),
+            },
+            {
+              id: "security-policy",
+              title: "编辑安全防护阈值与白名单策略",
+              subtitle: "配置可信 IP、资金异动及防爆破报警阈值",
+              keywords: "policy whitelist threshold 策略 阈值 白名单",
+              icon: SlidersHorizontal,
+              action: () => setPolicyOpen(true),
+            },
+            {
+              id: "security-toggle-acked",
+              title: showAcked ? "隐藏已处理安全告警" : "显示全部（含已处理）安全告警",
+              subtitle: "切换告警列表的已处理过滤条件",
+              keywords: "acked filter 已处理 过滤 告警",
+              icon: ShieldCheck,
+              action: () => setShowAcked((prev) => !prev),
+            },
+          ]
+        : [],
+    [isMainInstance, showAcked],
+  )
+  usePageCommands("security-page", securityPageCommands)
+
   if (!isMainInstance) {
     return (
       <InstanceDataNotice
@@ -110,21 +157,66 @@ export default function SecurityPage() {
       setScanning(false)
     }
   }
+  triggerScanRef.current = triggerScan
 
-  async function toggleAck(item: SecurityThreatAlert) {
-    if (!item.id) {
-      toast.info("请先点击上方「立即扫描」持久化该告警后再标记已处理")
-      return
+  async function toggleAck(item: SecurityThreatAlert, skipUndoToast = false) {
+    let targetItem = item
+    let baseData = overview.data
+    if (!targetItem.id) {
+      setScanning(true)
+      try {
+        const scanned = await apiFetch<SecurityOverviewResponse>("/ohlao/security/scan", {
+          method: "POST",
+          body: JSON.stringify({ window: windowKey, notify: false }),
+        })
+        overview.setData(scanned)
+        baseData = scanned
+        const matched = (scanned.alerts ?? []).find(
+          (a) =>
+            typeof a.id === "number" &&
+            a.id > 0 &&
+            ((targetItem.fingerprint && a.fingerprint === targetItem.fingerprint) ||
+              (a.category === targetItem.category && a.title === targetItem.title)),
+        )
+        if (!matched) {
+          toast.info("该威胁在最新扫描中已自动消除")
+          return
+        }
+        targetItem = matched
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "自动落盘告警失败，请重试")
+        return
+      } finally {
+        setScanning(false)
+      }
     }
-    setAckingId(item.id)
-    try {
-      await apiFetch(`/ohlao/security/events/${item.id}/ack`, {
-        method: "POST",
-        body: JSON.stringify({ acknowledged: !item.acknowledged }),
+    const targetID = targetItem.id
+    if (typeof targetID !== "number" || targetID <= 0) return
+    const prevData = baseData
+    const nextAck = !targetItem.acknowledged
+    if (prevData) {
+      overview.setData({
+        ...prevData,
+        alerts: (prevData.alerts ?? []).map((a) => (a.id === targetID ? { ...a, acknowledged: nextAck } : a)),
       })
-      toast.success(item.acknowledged ? "已恢复为待处理告警" : "已标记为已处理")
+    }
+    setAckingId(targetID)
+    try {
+      await apiFetch(`/ohlao/security/events/${targetID}/ack`, {
+        method: "POST",
+        body: JSON.stringify({ acknowledged: nextAck }),
+      })
+      if (skipUndoToast) {
+        toast.success(nextAck ? "已撤销，恢复为已处理" : "已撤销，恢复为待处理告警")
+      } else {
+        toastWithUndo(nextAck ? "已标记为已处理" : "已恢复为待处理告警", {
+          duration: 5200,
+          undo: () => toggleAck({ ...targetItem, acknowledged: nextAck }, true),
+        })
+      }
       void overview.refetch()
     } catch (err) {
+      if (prevData) overview.setData(prevData)
       toast.error(err instanceof Error ? err.message : "更新状态失败")
     } finally {
       setAckingId(null)
@@ -156,40 +248,68 @@ export default function SecurityPage() {
     }
   }
 
-  async function addTrustedIP(ip: string) {
+  async function addTrustedIP(ip: string, skipUndoToast = false) {
     if (!data?.policy) return
     const target = ip.trim()
     if (!target) return
+    const prevData = overview.data
     const current = data.policy.trusted_ips ?? []
     const next = Array.from(new Set([...current, target]))
+    if (prevData) {
+      overview.setData({
+        ...prevData,
+        policy: { ...prevData.policy, trusted_ips: next },
+      })
+    }
     setUpdatingTrustedIP(target)
     try {
       await apiFetch<SecurityPolicy>("/ohlao/security/policy", {
         method: "PUT",
         body: JSON.stringify({ ...data.policy, trusted_ips: next }),
       })
-      toast.success(`已将 ${target} 加入可信 IP 白名单`)
+      if (skipUndoToast) {
+        toast.success(`已撤销，${target} 已恢复加入白名单`)
+      } else {
+        toastWithUndo(`已将 ${target} 加入可信 IP 白名单`, {
+          undo: () => removeTrustedIP(target, true),
+        })
+      }
       void overview.refetch()
     } catch (err) {
+      if (prevData) overview.setData(prevData)
       toast.error(err instanceof Error ? err.message : "加入白名单失败")
     } finally {
       setUpdatingTrustedIP(null)
     }
   }
 
-  async function removeTrustedIP(target: string) {
+  async function removeTrustedIP(target: string, skipUndoToast = false) {
     if (!data?.policy) return
+    const prevData = overview.data
     const current = data.policy.trusted_ips ?? []
     const next = current.filter((item) => item !== target)
+    if (prevData) {
+      overview.setData({
+        ...prevData,
+        policy: { ...prevData.policy, trusted_ips: next },
+      })
+    }
     setUpdatingTrustedIP(target)
     try {
       await apiFetch<SecurityPolicy>("/ohlao/security/policy", {
         method: "PUT",
         body: JSON.stringify({ ...data.policy, trusted_ips: next }),
       })
-      toast.success(`已将 ${target} 移出白名单`)
+      if (skipUndoToast) {
+        toast.success(`已撤销，${target} 已移出白名单`)
+      } else {
+        toastWithUndo(`已将 ${target} 移出白名单`, {
+          undo: () => addTrustedIP(target, true),
+        })
+      }
       void overview.refetch()
     } catch (err) {
+      if (prevData) overview.setData(prevData)
       toast.error(err instanceof Error ? err.message : "移除白名单失败")
     } finally {
       setUpdatingTrustedIP(null)
@@ -201,7 +321,7 @@ export default function SecurityPage() {
       <PageHeader
         icon={<ShieldCheck className="size-4" />}
         title="实时安全防护与威胁响应中心"
-        description="8 维只读安全雷达、可疑 IP 与资金异动告警、白话百科及防爆破策略"
+        description="8 维安全雷达、可疑 IP 与资金异动告警"
         filters={
           <Segmented
             ariaLabel="安全监控时间窗口"
@@ -255,7 +375,15 @@ export default function SecurityPage() {
         refreshing={manualRefreshing || overview.loading}
       />
 
-      <SecurityHeroSummary data={data} />
+      {overview.error && !data ? (
+        <ErrorAlert
+          title="读取安全态势失败"
+          message={overview.error}
+          onRetry={() => void overview.forceRefetch()}
+        />
+      ) : null}
+
+      <SecurityHeroSummary data={data} loading={overview.loading} />
 
       {data && !data.capabilities?.sub2api_connected ? (
         <div className="flex flex-col justify-between gap-2 rounded-[var(--ui-panel-radius)] border border-warning/35 bg-warning/8 px-3.5 py-2 text-xs sm:flex-row sm:items-center">
@@ -271,14 +399,18 @@ export default function SecurityPage() {
 
       {/* 8 大防护维度状态矩阵 */}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
-        {(data?.defense_cards ?? []).map((card) => (
-          <DefenseCardTile
-            key={card.category}
-            card={card}
-            active={selectedCategory === card.category}
-            onToggle={toggleCategory}
-          />
-        ))}
+        {overview.loading && !data
+          ? Array.from({ length: 8 }).map((_, idx) => (
+              <Skeleton key={idx} className="h-28 rounded-[var(--ui-panel-radius)]" />
+            ))
+          : (data?.defense_cards ?? []).map((card) => (
+              <DefenseCardTile
+                key={card.category}
+                card={card}
+                active={selectedCategory === card.category}
+                onToggle={toggleCategory}
+              />
+            ))}
       </div>
 
       <SecurityDetailTabs

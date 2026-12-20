@@ -1,6 +1,7 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useSearchParams } from "react-router-dom"
 import {
   Activity,
   AlertTriangle,
@@ -8,25 +9,27 @@ import {
   Calculator,
   CheckCircle2,
   Coins,
-  Database,
   Download,
   Layers,
   ListFilter,
+  RefreshCw,
   RotateCcw,
-  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Tags,
   TrendingUp,
+  X,
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { DataPagination } from "@/components/ui/data-pagination"
 import { KpiMetricCard } from "@/components/ui/kpi-metric-card"
 import { PageHeader } from "@/components/ui/page-header"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { RouteViewTabs } from "@/components/ui/route-view-tabs"
-import { RouterSafeLink } from "@/components/ui/router-safe-link"
 import { SearchInput } from "@/components/ui/search-input"
 import { Segmented } from "@/components/ui/segmented"
 import {
@@ -65,18 +68,31 @@ import { relativeTime } from "@/lib/format"
 import { usePageCommands, type PageContextCommand } from "@/lib/page-context-actions"
 import { useOptionalOpsWorkspace } from "@/lib/ops-workspace-context"
 import { useChannels } from "@/lib/queries"
+import { useManualRefreshTick } from "@/lib/refresh-context"
 import { cn } from "@/lib/utils"
 
 const ALL_VALUE = "__all__"
+
+const PRICE_CHECK_LABELS: Record<string, string> = {
+  mismatch: "偏离官价",
+  default_official: "默认官价",
+  cn_model: "国产模型",
+}
+
+const LINKAGE_LABELS: Record<string, string> = {
+  linked: "已接入本站",
+  has_key: "有 Key 未接入",
+  opportunity: "最优未接入",
+  none: "尚未建 Key",
+}
 
 function totalChangesOf(counts?: ModelPlazaDiffSummary | null): number {
   if (!counts) return 0
   return (counts.added ?? 0) + (counts.price_up ?? 0) + (counts.price_down ?? 0) + (counts.changed ?? 0) + (counts.removed ?? 0)
 }
 
-function readInitialPlazaParam(name: string): string {
-  if (typeof window === "undefined") return ""
-  return new URLSearchParams(window.location.search).get(name)?.trim() || ""
+function readParam(params: URLSearchParams, name: string): string {
+  return params.get(name)?.trim() || ""
 }
 
 const VALID_VIEW_MODES = new Set<ModelPlazaViewMode>(["aggregated", "detail", "changes"])
@@ -100,22 +116,27 @@ function calculatorSourceOf(offer: EnrichedUpstreamModelOffer): MediaPricingSour
 export function ModelPlazaPage() {
   const workspace = useOptionalOpsWorkspace()
   const isMainInstance = workspace ? workspace.isMainInstance : true
+  const sub2Enabled = isMainInstance && (workspace?.sub2Connected ?? true)
   const channels = useChannels()
+  const [searchParams, setSearchParams] = useSearchParams()
+
   const [viewMode, setViewMode] = useState<ModelPlazaViewMode>(() => {
-    const raw = readInitialPlazaParam("view") as ModelPlazaViewMode
+    const raw = readParam(searchParams, "view") as ModelPlazaViewMode
     return VALID_VIEW_MODES.has(raw) ? raw : "aggregated"
   })
-  const [channelID, setChannelID] = useState<string>(() => readInitialPlazaParam("channel_id"))
-  const [group, setGroup] = useState<string>(() => readInitialPlazaParam("group"))
-  const [vendor, setVendor] = useState<string>(() => readInitialPlazaParam("vendor"))
-  const [category, setCategory] = useState<string>(() => readInitialPlazaParam("category"))
-  const [billing, setBilling] = useState<string>(() => readInitialPlazaParam("billing"))
-  const [changeFilter, setChangeFilter] = useState<string>(() => readInitialPlazaParam("change"))
-  const [priceCheckFilter, setPriceCheckFilter] = useState<string>(() => readInitialPlazaParam("price_check"))
-  const [linkageFilter, setLinkageFilter] = useState<string>(() => readInitialPlazaParam("linkage"))
-  const [sortBy, setSortBy] = useState<string>(() => readInitialPlazaParam("sort") || "channels_desc")
-  const [keyword, setKeyword] = useState(() => readInitialPlazaParam("q"))
+  const [channelID, setChannelID] = useState<string>(() => readParam(searchParams, "channel_id"))
+  const [group, setGroup] = useState<string>(() => readParam(searchParams, "group"))
+  const [vendor, setVendor] = useState<string>(() => readParam(searchParams, "vendor"))
+  const [category, setCategory] = useState<string>(() => readParam(searchParams, "category"))
+  const [billing, setBilling] = useState<string>(() => readParam(searchParams, "billing"))
+  const [changeFilter, setChangeFilter] = useState<string>(() => readParam(searchParams, "change"))
+  const [priceCheckFilter, setPriceCheckFilter] = useState<string>(() => readParam(searchParams, "price_check"))
+  const [linkageFilter, setLinkageFilter] = useState<string>(() => readParam(searchParams, "linkage"))
+  const [sortBy, setSortBy] = useState<string>(() => readParam(searchParams, "sort") || "channels_desc")
+  const [keyword, setKeyword] = useState(() => readParam(searchParams, "q"))
+  const [debouncedKeyword, setDebouncedKeyword] = useState(() => readParam(searchParams, "q"))
   const [vendorSelectOpen, setVendorSelectOpen] = useState(false)
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(false)
 
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(30)
@@ -124,8 +145,18 @@ export function ModelPlazaPage() {
   const [aggRows, setAggRows] = useState<AggregatedUpstreamModel[]>([])
   const [detailRows, setDetailRows] = useState<EnrichedUpstreamModelOffer[]>([])
   const [changeRows, setChangeRows] = useState<UpstreamModelChangeItem[]>([])
+  const [loadedViews, setLoadedViews] = useState<Record<ModelPlazaViewMode, boolean>>({
+    aggregated: false,
+    detail: false,
+    changes: false,
+  })
   const [changeTabCounts, setChangeTabCounts] = useState<ModelPlazaDiffSummary | null>(null)
   const [total, setTotal] = useState(0)
+
+  const loadSeqRef = useRef(0)
+  const loadAbortRef = useRef<AbortController | null>(null)
+  const groupsSeqRef = useRef(0)
+  const groupsAbortRef = useRef<AbortController | null>(null)
 
   const [groups, setGroups] = useState<GroupSummary[]>([])
   const [vendors, setVendors] = useState<VendorSummary[]>([])
@@ -162,9 +193,16 @@ export function ModelPlazaPage() {
   }, [])
 
   const loadGroups = useCallback(async () => {
+    groupsAbortRef.current?.abort()
+    const controller = new AbortController()
+    groupsAbortRef.current = controller
+    const seq = ++groupsSeqRef.current
     const query = channelID ? `?channel_id=${channelID}` : ""
     try {
-      const res = await apiFetch<GroupsResponse>(`/ohlao/upstream-models/groups${query}`)
+      const res = await apiFetch<GroupsResponse>(`/ohlao/upstream-models/groups${query}`, {
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || seq !== groupsSeqRef.current) return
       setGroups(res.groups ?? [])
       setVendors(res.vendors ?? [])
       setCategories(res.categories ?? [])
@@ -181,7 +219,8 @@ export function ModelPlazaPage() {
       )
       setLastSyncAt(res.lastSyncAt ?? null)
       setAutoSync(res.autoSync ?? null)
-    } catch {
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError" || controller.signal.aborted || seq !== groupsSeqRef.current) return
       setGroups([])
       setVendors([])
       setCategories([])
@@ -191,62 +230,32 @@ export function ModelPlazaPage() {
     }
   }, [channelID])
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const params = new URLSearchParams()
-      if (channelID) params.set("channel_id", channelID)
-      if (keyword.trim()) params.set("q", keyword.trim())
-      params.set("limit", String(pageSize))
-      params.set("offset", String((page - 1) * pageSize))
+  useEffect(() => {
+    if (keyword === "") {
+      setDebouncedKeyword("")
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(keyword)
+    }, 220)
+    return () => window.clearTimeout(timer)
+  }, [keyword])
 
-      if (viewMode === "changes") {
-        if (changeFilter && changeFilter !== "any") {
-          params.set("change_type", changeFilter)
-        }
-        const res = await apiFetch<{
-          items: UpstreamModelChangeItem[]
-          total: number
-          counts?: ModelPlazaDiffSummary
-        }>(`/ohlao/upstream-models/changes?${params.toString()}`)
-        setChangeRows(res.items ?? [])
-        setTotal(res.total ?? 0)
-        if (res.counts) setChangeTabCounts(res.counts)
-      } else {
-        if (group) params.set("group", group)
-        if (vendor) params.set("vendor", vendor)
-        if (category) params.set("category", category)
-        if (billing) params.set("billing", billing)
-        if (changeFilter) params.set("change", changeFilter)
-        if (priceCheckFilter) params.set("price_check", priceCheckFilter)
-        if (linkageFilter) params.set("linkage", linkageFilter)
-        if (sortBy) params.set("sort", sortBy)
-
-        if (viewMode === "aggregated") {
-          const res = await apiFetch<{
-            items: AggregatedUpstreamModel[]
-            total: number
-          }>(`/ohlao/upstream-models/aggregated?${params.toString()}`)
-          setAggRows(res.items ?? [])
-          setTotal(res.total ?? 0)
-        } else {
-          const res = await apiFetch<{
-            items: EnrichedUpstreamModelOffer[]
-            total: number
-          }>(`/ohlao/upstream-models?${params.toString()}`)
-          setDetailRows(res.items ?? [])
-          setTotal(res.total ?? 0)
-        }
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载上游模型广场数据失败")
-      setAggRows([])
-      setDetailRows([])
-      setChangeRows([])
-      setTotal(0)
-    } finally {
-      setLoading(false)
+  useEffect(() => {
+    const next = new URLSearchParams()
+    if (viewMode !== "aggregated") next.set("view", viewMode)
+    if (channelID) next.set("channel_id", channelID)
+    if (group) next.set("group", group)
+    if (vendor) next.set("vendor", vendor)
+    if (category) next.set("category", category)
+    if (billing) next.set("billing", billing)
+    if (changeFilter) next.set("change", changeFilter)
+    if (priceCheckFilter) next.set("price_check", priceCheckFilter)
+    if (linkageFilter) next.set("linkage", linkageFilter)
+    if (sortBy && sortBy !== "channels_desc") next.set("sort", sortBy)
+    if (debouncedKeyword.trim()) next.set("q", debouncedKeyword.trim())
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true })
     }
   }, [
     viewMode,
@@ -259,10 +268,101 @@ export function ModelPlazaPage() {
     priceCheckFilter,
     linkageFilter,
     sortBy,
-    keyword,
+    debouncedKeyword,
+    searchParams,
+    setSearchParams,
+  ])
+
+  const loadData = useCallback(async () => {
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
+    const seq = ++loadSeqRef.current
+    const targetView = viewMode
+
+    setLoading(true)
+    setError(null)
+    try {
+      const params = new URLSearchParams()
+      if (channelID) params.set("channel_id", channelID)
+      if (debouncedKeyword.trim()) params.set("q", debouncedKeyword.trim())
+      params.set("limit", String(pageSize))
+      params.set("offset", String((page - 1) * pageSize))
+
+      if (targetView === "changes") {
+        if (changeFilter && changeFilter !== "any") {
+          params.set("change_type", changeFilter)
+        }
+        const res = await apiFetch<{
+          items: UpstreamModelChangeItem[]
+          total: number
+          counts?: ModelPlazaDiffSummary
+        }>(`/ohlao/upstream-models/changes?${params.toString()}`, { signal: controller.signal })
+        if (seq !== loadSeqRef.current) return
+        setChangeRows(res.items ?? [])
+        setTotal(res.total ?? 0)
+        if (res.counts) setChangeTabCounts(res.counts)
+        setLoadedViews((prev) => (prev.changes ? prev : { ...prev, changes: true }))
+      } else {
+        if (group) params.set("group", group)
+        if (vendor) params.set("vendor", vendor)
+        if (category) params.set("category", category)
+        if (billing) params.set("billing", billing)
+        if (changeFilter) params.set("change", changeFilter)
+        if (priceCheckFilter) params.set("price_check", priceCheckFilter)
+        if (linkageFilter) params.set("linkage", linkageFilter)
+        if (sortBy) params.set("sort", sortBy)
+
+        if (targetView === "aggregated") {
+          const res = await apiFetch<{
+            items: AggregatedUpstreamModel[]
+            total: number
+          }>(`/ohlao/upstream-models/aggregated?${params.toString()}`, { signal: controller.signal })
+          if (seq !== loadSeqRef.current) return
+          setAggRows(res.items ?? [])
+          setTotal(res.total ?? 0)
+          setLoadedViews((prev) => (prev.aggregated ? prev : { ...prev, aggregated: true }))
+        } else {
+          const res = await apiFetch<{
+            items: EnrichedUpstreamModelOffer[]
+            total: number
+          }>(`/ohlao/upstream-models?${params.toString()}`, { signal: controller.signal })
+          if (seq !== loadSeqRef.current) return
+          setDetailRows(res.items ?? [])
+          setTotal(res.total ?? 0)
+          setLoadedViews((prev) => (prev.detail ? prev : { ...prev, detail: true }))
+        }
+      }
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError" || controller.signal.aborted || seq !== loadSeqRef.current) {
+        return
+      }
+      setError(err instanceof Error ? err.message : "加载上游模型广场数据失败")
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoading(false)
+      }
+    }
+  }, [
+    viewMode,
+    channelID,
+    group,
+    vendor,
+    category,
+    billing,
+    changeFilter,
+    priceCheckFilter,
+    linkageFilter,
+    sortBy,
+    debouncedKeyword,
     page,
     pageSize,
   ])
+
+  useEffect(() => () => {
+    loadAbortRef.current?.abort()
+    groupsAbortRef.current?.abort()
+  }, [])
 
   useEffect(() => {
     void loadGroups()
@@ -276,45 +376,61 @@ export function ModelPlazaPage() {
     await Promise.all([loadGroups(), loadData()])
   }, [loadGroups, loadData])
 
-  const sync = useCallback(async () => {
-    setSyncing(true)
-    try {
-      const query = channelID ? `?channel_ids=${channelID}` : ""
-      const res = await apiFetch<{
-        ok: number
-        failed: number
-        saved: number
-        elapsed: string
-        diff?: ModelPlazaDiffSummary
-        items: Array<{ channel_name: string; models: number; error?: string }>
-      }>(`/ohlao/upstream-models/sync${query}`, { method: "POST" })
-      const failedNames = (res.items ?? [])
-        .filter((item) => item.error)
-        .map((item) => `${item.channel_name}: ${item.error}`)
-      const diffParts = [
-        res.diff?.added ? `新增 ${res.diff.added}` : "",
-        res.diff?.price_up ? `涨价 ${res.diff.price_up}` : "",
-        res.diff?.price_down ? `降价 ${res.diff.price_down}` : "",
-        res.diff?.changed ? `变更 ${res.diff.changed}` : "",
-        res.diff?.removed ? `下架 ${res.diff.removed}` : "",
-      ].filter(Boolean)
-      const diffDesc = diffParts.length ? `${diffParts.join(" · ")} · 耗时 ${res.elapsed}` : `无价格/清单异动 · 耗时 ${res.elapsed}`
-      if (res.failed > 0) {
-        toast.warning(`同步完成 ${res.ok} 个渠道，失败 ${res.failed} 个`, {
-          description: failedNames.slice(0, 3).join(" / "),
-        })
-      } else {
-        toast.success(`已同步 ${res.ok} 个渠道，写入 ${res.saved} 条报价`, {
-          description: diffDesc,
-        })
+  const manualRefreshTick = useManualRefreshTick()
+  const lastManualTickRef = useRef(manualRefreshTick)
+  useEffect(() => {
+    if (manualRefreshTick === lastManualTickRef.current) return
+    lastManualTickRef.current = manualRefreshTick
+    void handleRefreshAll()
+  }, [manualRefreshTick, handleRefreshAll])
+
+  const sync = useCallback(
+    async (targetChannelIDs?: number[]) => {
+      setSyncing(true)
+      try {
+        const idsParam =
+          targetChannelIDs && targetChannelIDs.length > 0
+            ? `?channel_ids=${targetChannelIDs.join(",")}`
+            : channelID
+              ? `?channel_ids=${channelID}`
+              : ""
+        const res = await apiFetch<{
+          ok: number
+          failed: number
+          saved: number
+          elapsed: string
+          diff?: ModelPlazaDiffSummary
+          items: Array<{ channel_name: string; models: number; error?: string }>
+        }>(`/ohlao/upstream-models/sync${idsParam}`, { method: "POST" })
+        const failedNames = (res.items ?? [])
+          .filter((item) => item.error)
+          .map((item) => `${item.channel_name}: ${item.error}`)
+        const diffParts = [
+          res.diff?.added ? `新增 ${res.diff.added}` : "",
+          res.diff?.price_up ? `涨价 ${res.diff.price_up}` : "",
+          res.diff?.price_down ? `降价 ${res.diff.price_down}` : "",
+          res.diff?.changed ? `变更 ${res.diff.changed}` : "",
+          res.diff?.removed ? `下架 ${res.diff.removed}` : "",
+        ].filter(Boolean)
+        const diffDesc = diffParts.length ? `${diffParts.join(" · ")} · 耗时 ${res.elapsed}` : `无价格/清单异动 · 耗时 ${res.elapsed}`
+        if (res.failed > 0) {
+          toast.warning(`同步完成 ${res.ok} 个渠道，失败 ${res.failed} 个`, {
+            description: failedNames.slice(0, 3).join(" / "),
+          })
+        } else {
+          toast.success(`已同步 ${res.ok} 个渠道，写入 ${res.saved} 条报价`, {
+            description: diffDesc,
+          })
+        }
+        await Promise.all([loadGroups(), loadData()])
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "抓取上游模型广场失败")
+      } finally {
+        setSyncing(false)
       }
-      await Promise.all([loadGroups(), loadData()])
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "抓取上游模型广场失败")
-    } finally {
-      setSyncing(false)
-    }
-  }, [channelID, loadData, loadGroups])
+    },
+    [channelID, loadData, loadGroups],
+  )
 
   const resetFilters = useCallback(() => {
     setChannelID("")
@@ -326,6 +442,7 @@ export function ModelPlazaPage() {
     setPriceCheckFilter("")
     setLinkageFilter("")
     setKeyword("")
+    setDebouncedKeyword("")
     setSortBy("channels_desc")
     setExpandedKeys(new Set())
     setPage(1)
@@ -346,6 +463,7 @@ export function ModelPlazaPage() {
     setPriceCheckFilter("")
     setLinkageFilter("")
     setKeyword(modelName)
+    setDebouncedKeyword(modelName)
     setPage(1)
     setExpandedKeys(new Set([modelName.toLowerCase()]))
   }, [])
@@ -431,11 +549,122 @@ export function ModelPlazaPage() {
 
   const topVendorsHint = useMemo(() => {
     const names = vendors
-      .slice(0, 3)
+      .slice(0, 2)
       .map((v) => v.vendor)
       .filter(Boolean)
-    return names.length ? names.join(" / ") : "等待抓取识别"
+    if (!names.length) return "等待抓取识别"
+    return vendors.length > 2 ? `${names.join(" / ")} 等` : names.join(" / ")
   }, [vendors])
+
+  const failedErrorEntries = useMemo(() => {
+    const raw = autoSync?.lastError?.trim()
+    if (!raw) return []
+    return raw
+      .split(/\s*(?:;|；|\n|\s+\/\s+)\s*/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  }, [autoSync?.lastError])
+
+  const failedChannelIDs = useMemo(() => {
+    if (failedErrorEntries.length === 0) return []
+    const list = channels.data ?? []
+    const ids = new Set<number>()
+    for (const entry of failedErrorEntries) {
+      const prefix = entry.split(/[:：]/)[0]?.trim().toLowerCase()
+      for (const ch of list) {
+        const nameLower = ch.name.trim().toLowerCase()
+        if (!nameLower) continue
+        if (prefix === nameLower || entry.toLowerCase().startsWith(nameLower + ":") || entry.toLowerCase().startsWith(nameLower + "：")) {
+          ids.add(ch.id)
+        }
+      }
+    }
+    return [...ids]
+  }, [failedErrorEntries, channels.data])
+
+  const secondaryFilterCount = useMemo(
+    () => [category, billing, linkageFilter].filter(Boolean).length,
+    [category, billing, linkageFilter],
+  )
+
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{ id: string; label: string; onClear: () => void }> = []
+    if (channelID) {
+      const chName = (channels.data ?? []).find((item) => String(item.id) === channelID)?.name || `渠道 #${channelID}`
+      chips.push({
+        id: "channel",
+        label: `渠道：${chName}`,
+        onClear: () => {
+          setChannelID("")
+          setGroup("")
+          setPage(1)
+        },
+      })
+    }
+    if (viewMode !== "changes") {
+      if (group) {
+        chips.push({
+          id: "group",
+          label: `分组：${group}`,
+          onClear: () => {
+            setGroup("")
+            setPage(1)
+          },
+        })
+      }
+      if (vendor) {
+        chips.push({
+          id: "vendor",
+          label: `厂商：${vendor}`,
+          onClear: () => {
+            setVendor("")
+            setPage(1)
+          },
+        })
+      }
+      if (priceCheckFilter) {
+        chips.push({
+          id: "price_check",
+          label: `官价态：${PRICE_CHECK_LABELS[priceCheckFilter] ?? priceCheckFilter}`,
+          onClear: () => {
+            setPriceCheckFilter("")
+            setPage(1)
+          },
+        })
+      }
+      if (category) {
+        chips.push({
+          id: "category",
+          label: `分类：${CATEGORY_LABELS[category] ?? category}`,
+          onClear: () => {
+            setCategory("")
+            setPage(1)
+          },
+        })
+      }
+      if (billing) {
+        chips.push({
+          id: "billing",
+          label: `计费：${BILLING_KIND_LABELS[billing] ?? billing}`,
+          onClear: () => {
+            setBilling("")
+            setPage(1)
+          },
+        })
+      }
+      if (linkageFilter) {
+        chips.push({
+          id: "linkage",
+          label: `接入态：${LINKAGE_LABELS[linkageFilter] ?? linkageFilter}`,
+          onClear: () => {
+            setLinkageFilter("")
+            setPage(1)
+          },
+        })
+      }
+    }
+    return chips
+  }, [channelID, channels.data, viewMode, group, vendor, priceCheckFilter, category, billing, linkageFilter])
 
   const syncTimeIso = autoSync?.lastRunAt || lastSyncAt
   const headerStatus = (
@@ -458,17 +687,80 @@ export function ModelPlazaPage() {
         <span>官价尺：官方价与多渠道共识（国模 1:1）</span>
       )}
       {autoSync?.notEnabledChannels && autoSync.notEnabledChannels.length > 0 ? (
-        <span
-          className="text-muted-foreground"
-          title={`以下上游未开启模型广场接口，已自动跳过：${autoSync.notEnabledChannels.join("、")}`}
-        >
-          已跳过未开启广场：{autoSync.notEnabledChannels.join("、")}
-        </span>
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--ui-radius)] border border-border/70 bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              已跳过 {autoSync.notEnabledChannels.length} 个未开启广场
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="start" className="w-80 space-y-2 p-3 text-xs">
+            <div className="font-medium text-foreground">已自动跳过未开启模型广场的上游</div>
+            <p className="text-muted-foreground">以下上游未暴露模型广场接口，巡检时自动跳过且不计入失败：</p>
+            <div className="flex flex-wrap gap-1">
+              {autoSync.notEnabledChannels.map((name) => (
+                <Badge key={name} variant="secondary" className="rounded-[var(--ui-radius)] text-[0.7rem] font-normal">
+                  {name}
+                </Badge>
+              ))}
+            </div>
+          </PopoverContent>
+        </Popover>
       ) : null}
-      {autoSync?.lastError ? (
-        <span className="max-w-[260px] truncate text-warning" title={autoSync.lastError}>
-          部分失败：{autoSync.lastError}
-        </span>
+      {failedErrorEntries.length > 0 ? (
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--ui-radius)] border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs font-medium text-warning transition-colors hover:bg-warning/15"
+            >
+              <AlertTriangle className="size-3 shrink-0" />
+              部分失败（{failedErrorEntries.length}）· 查看详情
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="start" className="w-96 space-y-2.5 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">上次抓取异常明细</span>
+              <span className="text-[0.7rem] text-muted-foreground">{failedErrorEntries.length} 项</span>
+            </div>
+            <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+              {failedErrorEntries.map((entry, idx) => (
+                <li
+                  key={`${idx}-${entry.slice(0, 24)}`}
+                  className="rounded-[var(--ui-radius)] border border-warning/30 bg-warning/5 px-2 py-1.5 break-all text-foreground/90"
+                >
+                  {entry}
+                </li>
+              ))}
+            </ul>
+            <div className="flex items-center justify-end gap-1.5 border-t border-border/60 pt-2">
+              {failedChannelIDs.length > 0 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 gap-1 rounded-[var(--ui-radius)] px-2.5 text-xs"
+                  disabled={syncing}
+                  onClick={() => void sync(failedChannelIDs)}
+                >
+                  <RefreshCw className={cn("size-3", syncing && "animate-spin")} />
+                  仅重抓失败渠道（{failedChannelIDs.length}）
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 rounded-[var(--ui-radius)] px-2.5 text-xs"
+                disabled={syncing}
+                onClick={() => void sync()}
+              >
+                重抓全部
+              </Button>
+            </div>
+          </PopoverContent>
+        </Popover>
       ) : null}
     </>
   )
@@ -503,7 +795,14 @@ export function ModelPlazaPage() {
     [viewMode, displayChangeCounts, distinctModels, totalOffers, activeChangeCounts],
   )
 
-  const isFirstLoading = loading && aggRows.length === 0 && detailRows.length === 0 && changeRows.length === 0 && !error
+  const activeRowsEmpty =
+    viewMode === "aggregated"
+      ? aggRows.length === 0
+      : viewMode === "detail"
+        ? detailRows.length === 0
+        : changeRows.length === 0
+  const isViewFirstLoading = loading && !loadedViews[viewMode] && activeRowsEmpty && !error
+  const isRevalidating = loading && !isViewFirstLoading
 
   return (
     <div className="space-y-4">
@@ -512,20 +811,22 @@ export function ModelPlazaPage() {
         title="上游模型广场"
         description="展示上游标准价对照基准官价（未单标 = 默认官价，不一致自动标红；支持主站峰谷双档与国模 1:1 校验）及分组倍率与密钥池联动"
         filters={
-          <RouteViewTabs
-            ariaLabel="上游模型与核验视图切换"
-            activePath="/channels/models"
-            items={[
-              { to: "/channels/models", label: "模型与比价", icon: Boxes },
-              { to: "/channels/pricing", label: "实扣倍率核验", icon: Coins },
-            ]}
-          />
+          sub2Enabled ? (
+            <RouteViewTabs
+              ariaLabel="上游模型与核验视图切换"
+              activePath="/channels/models"
+              items={[
+                { to: "/channels/models", label: "模型与比价", icon: Boxes },
+                { to: "/channels/pricing", label: "实扣成本核验", icon: Coins },
+              ]}
+            />
+          ) : undefined
         }
         status={headerStatus}
         onRefresh={() => void handleRefreshAll()}
         refreshing={loading}
         actions={
-          <>
+<>
             <Button
               type="button"
               variant="outline"
@@ -535,24 +836,6 @@ export function ModelPlazaPage() {
             >
               <Calculator className="size-3.5" />
               媒体计价
-            </Button>
-            <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs">
-              <RouterSafeLink to="/channels/key-hub">
-                <Database className="size-3.5" />
-                全网密钥池
-              </RouterSafeLink>
-            </Button>
-            <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs">
-              <RouterSafeLink to="/rates">
-                <ShieldCheck className="size-3.5" />
-                倍率守护
-              </RouterSafeLink>
-            </Button>
-            <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs">
-              <RouterSafeLink to="/channels/pricing">
-                <Coins className="size-3.5" />
-                倍率核验
-              </RouterSafeLink>
             </Button>
             <Button
               type="button"
@@ -623,10 +906,14 @@ export function ModelPlazaPage() {
           label="已接入本站"
           value={linkedModels}
           tone="brand"
-          hint={opportunityModels > 0 ? `另有 ${opportunityModels} 个最优未接入` : "全模型已覆盖接入"}
+          hint={opportunityModels > 0 ? `${opportunityModels} 待接入` : "全模型已接入"}
           progressPercent={distinctModels > 0 ? (linkedModels / distinctModels) * 100 : null}
           icon={<CheckCircle2 className="size-3.5 text-success" />}
-          title="点击筛选已接入本站的模型"
+          title={
+            opportunityModels > 0
+              ? `点击筛选已接入本站的模型（另有 ${opportunityModels} 个最优模型未接入）`
+              : "点击筛选已接入本站的模型"
+          }
           active={viewMode !== "changes" && linkageFilter === "linked"}
           onClick={() => {
             const nextLinkage = viewMode !== "changes" && linkageFilter === "linked" ? "" : "linked"
@@ -665,7 +952,7 @@ export function ModelPlazaPage() {
           }
           hint={
             totalActiveChanges > 0
-              ? `涨 ${activeChangeCounts.price_up} · 降 ${activeChangeCounts.price_down} · 增 ${activeChangeCounts.added} · 下架 ${activeChangeCounts.removed}`
+              ? `涨${activeChangeCounts.price_up} 降${activeChangeCounts.price_down} 增${activeChangeCounts.added} 删${activeChangeCounts.removed}`
               : "近期价格与清单稳定"
           }
           icon={
@@ -676,7 +963,11 @@ export function ModelPlazaPage() {
               )}
             />
           }
-          title="点击查看近 14 天新增、涨跌与下架异动流水"
+          title={
+            totalActiveChanges > 0
+              ? `点击查看近 14 天异动流水（涨价 ${activeChangeCounts.price_up} · 降价 ${activeChangeCounts.price_down} · 新增 ${activeChangeCounts.added} · 下架 ${activeChangeCounts.removed}）`
+              : "点击查看近 14 天新增、涨跌与下架异动流水"
+          }
           active={viewMode === "changes"}
           onClick={() => {
             setViewMode((prev) => (prev === "changes" ? "aggregated" : "changes"))
@@ -698,11 +989,12 @@ export function ModelPlazaPage() {
       ) : null}
 
       <Card className="ops-surface gap-0 rounded-[var(--ui-panel-radius)] border py-0 shadow-none">
-        <CardHeader className="flex flex-col gap-3 border-b border-border/60 px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-3">
+        <CardHeader className="flex flex-col gap-2.5 border-b border-border/60 px-4 py-3 2xl:flex-row 2xl:items-center 2xl:justify-between">
+          <div className="flex shrink-0 items-center gap-3">
             <CardTitle className="sr-only">上游模型标准价对照与异动视图</CardTitle>
             <Segmented<ModelPlazaViewMode>
               ariaLabel="上游模型广场视图切换"
+              className="shrink-0 whitespace-nowrap"
               value={viewMode}
               onValueChange={(next) => {
                 setViewMode(next)
@@ -795,7 +1087,7 @@ export function ModelPlazaPage() {
         </CardHeader>
 
         <CardContent className="space-y-3 px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Select
               value={channelID || ALL_VALUE}
               onValueChange={(val) => {
@@ -804,7 +1096,7 @@ export function ModelPlazaPage() {
                 setPage(1)
               }}
             >
-              <SelectTrigger size="sm" className="h-8 min-w-[122px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按上游渠道筛选">
+              <SelectTrigger size="sm" className="h-8 min-w-[104px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按上游渠道筛选">
                 <SelectValue placeholder="全部渠道" />
               </SelectTrigger>
               <SelectContent>
@@ -826,7 +1118,7 @@ export function ModelPlazaPage() {
                     setPage(1)
                   }}
                 >
-                  <SelectTrigger size="sm" className="h-8 max-w-[200px] min-w-[124px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按上游分组筛选">
+                  <SelectTrigger size="sm" className="h-8 max-w-[168px] min-w-[108px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按上游分组筛选">
                     <SelectValue placeholder="全部分组" />
                   </SelectTrigger>
                   <SelectContent>
@@ -848,7 +1140,7 @@ export function ModelPlazaPage() {
                     setPage(1)
                   }}
                 >
-                  <SelectTrigger size="sm" className="h-8 min-w-[116px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按厂商筛选">
+                  <SelectTrigger size="sm" className="h-8 min-w-[98px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按厂商筛选">
                     <SelectValue placeholder="全部厂商" />
                   </SelectTrigger>
                   <SelectContent>
@@ -868,7 +1160,7 @@ export function ModelPlazaPage() {
                     setPage(1)
                   }}
                 >
-                  <SelectTrigger size="sm" className="h-8 min-w-[122px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按官价核验状态筛选">
+                  <SelectTrigger size="sm" className="h-8 min-w-[108px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按官价核验状态筛选">
                     <SelectValue placeholder="全部官价态" />
                   </SelectTrigger>
                   <SelectContent>
@@ -880,72 +1172,13 @@ export function ModelPlazaPage() {
                 </Select>
 
                 <Select
-                  value={category || ALL_VALUE}
-                  onValueChange={(val) => {
-                    setCategory(val === ALL_VALUE ? "" : val)
-                    setPage(1)
-                  }}
-                >
-                  <SelectTrigger size="sm" className="h-8 min-w-[104px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按模型分类筛选">
-                    <SelectValue placeholder="全部分类" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={ALL_VALUE}>全部分类</SelectItem>
-                    {categories.map((item) => (
-                      <SelectItem key={item.key} value={item.key}>
-                        {CATEGORY_LABELS[item.key] ?? item.key}（{item.models}）
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-
-                <Select
-                  value={billing || ALL_VALUE}
-                  onValueChange={(val) => {
-                    setBilling(val === ALL_VALUE ? "" : val)
-                    setPage(1)
-                  }}
-                >
-                  <SelectTrigger size="sm" className="h-8 min-w-[106px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按计费方式筛选">
-                    <SelectValue placeholder="全部计费" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={ALL_VALUE}>全部计费</SelectItem>
-                    {billings.map((item) => (
-                      <SelectItem key={item.key} value={item.key}>
-                        {BILLING_KIND_LABELS[item.key] ?? item.key}（{item.models}）
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-
-                <Select
-                  value={linkageFilter || ALL_VALUE}
-                  onValueChange={(val) => {
-                    setLinkageFilter(val === ALL_VALUE ? "" : val)
-                    setPage(1)
-                  }}
-                >
-                  <SelectTrigger size="sm" className="h-8 min-w-[122px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按本站接入态筛选">
-                    <SelectValue placeholder="全部接入态" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={ALL_VALUE}>全部接入态</SelectItem>
-                    <SelectItem value="linked">已接入本站</SelectItem>
-                    <SelectItem value="has_key">已有 Key 未接入</SelectItem>
-                    <SelectItem value="opportunity">最优未接入</SelectItem>
-                    <SelectItem value="none">尚未建 Key</SelectItem>
-                  </SelectContent>
-                </Select>
-
-                <Select
                   value={sortBy}
                   onValueChange={(val) => {
                     setSortBy(val)
                     setPage(1)
                   }}
                 >
-                  <SelectTrigger size="sm" className="h-8 min-w-[138px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="排序方式">
+                  <SelectTrigger size="sm" className="h-8 min-w-[126px] rounded-[var(--ui-radius)] bg-background text-xs" aria-label="排序方式">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent align="end">
@@ -968,18 +1201,133 @@ export function ModelPlazaPage() {
                     )}
                   </SelectContent>
                 </Select>
+
+                <Popover open={moreFiltersOpen} onOpenChange={setMoreFiltersOpen}>
+                  <PopoverTrigger asChild>
+                    <Button
+                      type="button"
+                      variant={secondaryFilterCount > 0 ? "secondary" : "outline"}
+                      size="sm"
+                      className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs"
+                    >
+                      <SlidersHorizontal className="size-3.5" />
+                      更多筛选
+                      {secondaryFilterCount > 0 ? (
+                        <Badge
+                          variant="default"
+                          className="h-4 min-w-4 rounded-full px-1 text-[0.65rem] leading-none"
+                        >
+                          {secondaryFilterCount}
+                        </Badge>
+                      ) : null}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-72 space-y-3 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-foreground">高级维度筛选</span>
+                      {secondaryFilterCount > 0 ? (
+                        <button
+                          type="button"
+                          className="cursor-pointer text-xs text-muted-foreground hover:text-foreground"
+                          onClick={() => {
+                            setCategory("")
+                            setBilling("")
+                            setLinkageFilter("")
+                            setPage(1)
+                          }}
+                        >
+                          清空这 3 项
+                        </button>
+                      ) : null}
+                    </div>
+                    <div className="space-y-2">
+                      <div className="space-y-1">
+                        <span className="text-[0.72rem] text-muted-foreground">模型分类</span>
+                        <Select
+                          value={category || ALL_VALUE}
+                          onValueChange={(val) => {
+                            setCategory(val === ALL_VALUE ? "" : val)
+                            setPage(1)
+                          }}
+                        >
+                          <SelectTrigger size="sm" className="h-8 w-full rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按模型分类筛选">
+                            <SelectValue placeholder="全部分类" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={ALL_VALUE}>全部分类</SelectItem>
+                            {categories.map((item) => (
+                              <SelectItem key={item.key} value={item.key}>
+                                {CATEGORY_LABELS[item.key] ?? item.key}（{item.models}）
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1">
+                        <span className="text-[0.72rem] text-muted-foreground">计费方式</span>
+                        <Select
+                          value={billing || ALL_VALUE}
+                          onValueChange={(val) => {
+                            setBilling(val === ALL_VALUE ? "" : val)
+                            setPage(1)
+                          }}
+                        >
+                          <SelectTrigger size="sm" className="h-8 w-full rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按计费方式筛选">
+                            <SelectValue placeholder="全部计费" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={ALL_VALUE}>全部计费</SelectItem>
+                            {billings.map((item) => (
+                              <SelectItem key={item.key} value={item.key}>
+                                {BILLING_KIND_LABELS[item.key] ?? item.key}（{item.models}）
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1">
+                        <span className="text-[0.72rem] text-muted-foreground">本站接入态</span>
+                        <Select
+                          value={linkageFilter || ALL_VALUE}
+                          onValueChange={(val) => {
+                            setLinkageFilter(val === ALL_VALUE ? "" : val)
+                            setPage(1)
+                          }}
+                        >
+                          <SelectTrigger size="sm" className="h-8 w-full rounded-[var(--ui-radius)] bg-background text-xs" aria-label="按本站接入态筛选">
+                            <SelectValue placeholder="全部接入态" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={ALL_VALUE}>全部接入态</SelectItem>
+                            <SelectItem value="linked">已接入本站</SelectItem>
+                            <SelectItem value="has_key">已有 Key 未接入</SelectItem>
+                            <SelectItem value="opportunity">最优未接入</SelectItem>
+                            <SelectItem value="none">尚未建 Key</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                  </PopoverContent>
+                </Popover>
               </>
             ) : null}
 
             <SearchInput
               value={keyword}
-              placeholder="搜模型 / 厂商 / 渠道 / 分组"
-              className="w-full sm:w-60"
+              placeholder="搜模型 / 厂商 / 渠道"
+              className="w-full min-w-[164px] flex-1 sm:max-w-[220px]"
               onChange={(value) => {
                 setKeyword(value)
                 setPage(1)
               }}
             />
+
+            {isRevalidating ? (
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                <RefreshCw className="size-3 animate-spin" />
+                更新中…
+              </span>
+            ) : null}
 
             {hasActiveFilters ? (
               <Button
@@ -995,7 +1343,28 @@ export function ModelPlazaPage() {
             ) : null}
           </div>
 
-          {isFirstLoading ? (
+          {activeFilterChips.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeFilterChips.map((chip) => (
+                <span
+                  key={chip.id}
+                  className="inline-flex items-center gap-1 rounded-[var(--ui-radius)] border border-brand/30 bg-brand/8 px-2 py-0.5 text-xs text-foreground"
+                >
+                  <span>{chip.label}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除筛选 ${chip.label}`}
+                    onClick={chip.onClear}
+                    className="inline-flex size-3.5 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-brand/15 hover:text-foreground"
+                  >
+                    <X className="size-2.5" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {isViewFirstLoading ? (
             <PageLoading />
           ) : viewMode === "aggregated" ? (
             aggRows.length === 0 && !loading ? (
@@ -1021,12 +1390,14 @@ export function ModelPlazaPage() {
                 }
               />
             ) : (
-              <div>
+              <div className={cn("transition-opacity duration-150", isRevalidating && "pointer-events-none opacity-60")}>
                 <AggregatedModelsTable
                   items={aggRows}
                   expandedKeys={expandedKeys}
                   onToggleExpand={toggleExpand}
                   onOpenCalculator={openCalculator}
+                  isMainInstance={isMainInstance}
+                  sub2Enabled={sub2Enabled}
                 />
                 <DataPagination
                   page={page}
@@ -1058,8 +1429,13 @@ export function ModelPlazaPage() {
                 }
               />
             ) : (
-              <div>
-                <DetailOffersTable items={detailRows} onOpenCalculator={openCalculator} />
+              <div className={cn("transition-opacity duration-150", isRevalidating && "pointer-events-none opacity-60")}>
+                <DetailOffersTable
+                  items={detailRows}
+                  onOpenCalculator={openCalculator}
+                  isMainInstance={isMainInstance}
+                  sub2Enabled={sub2Enabled}
+                />
                 <DataPagination
                   page={page}
                   pageSize={pageSize}
@@ -1097,7 +1473,7 @@ export function ModelPlazaPage() {
               }
             />
           ) : (
-            <div>
+            <div className={cn("transition-opacity duration-150", isRevalidating && "pointer-events-none opacity-60")}>
               <RecentChangesTable items={changeRows} onInspectModel={inspectModelFromChange} />
               <DataPagination
                 page={page}

@@ -67,8 +67,9 @@ vi.mock("@/components/theme-provider", () => ({
     },
   ],
   useDesignPreferences: () => ({
-    design: "liquid-glass",
+    design: "ios",
     palette: "black-gold",
+    pack: "frost-gold",
     density: "comfortable",
     font: "geist",
     fontSize: 16,
@@ -253,15 +254,15 @@ describe("MonitorHeader top-right migrated actions", () => {
     const dialog = await screen.findByRole("dialog", { name: "外观设置" })
     expect(dialog).toBeInTheDocument()
     const largeFontButton = await screen.findByRole("button", { name: "大号" }, { timeout: 5000 })
-    expect(screen.getByRole("button", { name: "黑金流光" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "鎏金" })).toBeInTheDocument()
     // 深浅模式切换保持在顶栏独立小图标，不在面板内重复渲染
     expect(dialog.querySelector(".ui-ap-mode-icons")).toBeNull()
 
     fireEvent.click(largeFontButton)
     expect(mockSetFontSize).toHaveBeenCalledWith(18)
 
-    fireEvent.click(screen.getByRole("button", { name: "冰川青蓝" }))
-    expect(mockSetPalette).toHaveBeenCalledWith("glacier")
+    fireEvent.click(screen.getByRole("button", { name: "晴空蓝" }))
+    expect(mockSetPalette).toHaveBeenCalledWith("ios")
   })
 
   it("applies the full curated combination preset while keeping mode toggle outside the panel", async () => {
@@ -287,12 +288,13 @@ describe("MonitorHeader top-right migrated actions", () => {
     expect(document.title).toBe("实时监控 · OPS")
 
     fireEvent.click(screen.getByRole("button", { name: "外观与主题" }))
-    const bundleButton = await screen.findByTitle("曜石玻璃搭配 24K 香槟金", {}, { timeout: 5000 })
+    const bundleButton = await screen.findByRole("button", { name: /黑金奢曜/ }, { timeout: 5000 })
     fireEvent.click(bundleButton)
 
     expect(mockApplyAppearanceBundle).toHaveBeenCalledWith({
-      design: "liquid-glass",
+      design: "glass",
       palette: "black-gold",
+      pack: "frost-gold",
     })
     expect(mockSetTheme).toHaveBeenCalledWith("dark")
   })
@@ -413,7 +415,7 @@ describe("MonitorHeader top-right migrated actions", () => {
     })
 
     const { unmount } = render(
-      <MemoryRouter initialEntries={["/rates"]}>
+      <MemoryRouter initialEntries={["/channels/pricing"]}>
         <TooltipProvider>
           <SidebarProvider defaultOpen={true}>
             <WorkspaceSidebar />
@@ -423,11 +425,11 @@ describe("MonitorHeader top-right migrated actions", () => {
     )
 
     expect(screen.getByRole("link", { name: "渠道管理" })).toHaveAttribute("data-active", "false")
-    expect(screen.getByRole("link", { name: "倍率与调价" })).toHaveAttribute("data-active", "true")
+    expect(screen.getByRole("link", { name: "实扣成本核验" })).toHaveAttribute("data-active", "true")
     unmount()
 
     const { unmount: unmountSub } = render(
-      <MemoryRouter initialEntries={["/rates/auto-pricing"]}>
+      <MemoryRouter initialEntries={["/channels/keys"]}>
         <TooltipProvider>
           <SidebarProvider defaultOpen={true}>
             <WorkspaceSidebar />
@@ -435,11 +437,11 @@ describe("MonitorHeader top-right migrated actions", () => {
         </TooltipProvider>
       </MemoryRouter>,
     )
-    expect(screen.getByRole("link", { name: "倍率与调价" })).toHaveAttribute("data-active", "true")
+    expect(screen.getByRole("link", { name: "密钥管理" })).toHaveAttribute("data-active", "true")
     unmountSub()
 
     render(
-      <MemoryRouter initialEntries={["/rates"]}>
+      <MemoryRouter initialEntries={["/channels/pricing"]}>
         <TooltipProvider>
           <SidebarProvider defaultOpen={false}>
             <WorkspaceSidebar />

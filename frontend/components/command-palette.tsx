@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { useLocation, useNavigate } from "react-router-dom"
 import { useTheme } from "next-themes"
+import { findZeroResultSuggestions } from "@ai-design-system/effects"
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ChartNoAxesCombined,
   Clock,
   CornerDownLeft,
@@ -48,7 +50,7 @@ export function openCommandPalette() {
   }
 }
 
-type CommandGroup = "当前页面" | "最近使用" | "意图直达" | "页面导航" | "快捷操作" | "上游渠道"
+type CommandGroup = "当前页面" | "最近使用" | "切换实例" | "意图直达" | "页面导航" | "快捷操作" | "上游渠道"
 
 interface PaletteCommand {
   id: string
@@ -86,19 +88,36 @@ function matchesMultiTokenQuery(item: PaletteCommand, rawQuery: string): boolean
   return tokens.every((token) => haystack.includes(token))
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
 function HighlightText({ text, query }: { text: string; query: string }) {
-  const firstToken = query.trim().split(/\s+/).filter(Boolean)[0] ?? ""
-  if (!firstToken) return <>{text}</>
-  const idx = text.toLowerCase().indexOf(firstToken.toLowerCase())
-  if (idx < 0) return <>{text}</>
-  const before = text.slice(0, idx)
-  const match = text.slice(idx, idx + firstToken.length)
-  const after = text.slice(idx + firstToken.length)
+  const tokens = Array.from(
+    new Set(
+      query
+        .trim()
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter(Boolean),
+    ),
+  ).sort((a, b) => b.length - a.length)
+  if (tokens.length === 0) return <>{text}</>
+  const pattern = new RegExp(`(${tokens.map(escapeRegExp).join("|")})`, "gi")
+  const parts = text.split(pattern)
+  if (parts.length <= 1) return <>{text}</>
+  const tokenSet = new Set(tokens.map((t) => t.toLowerCase()))
   return (
     <>
-      {before}
-      <mark className="rounded-[2px] bg-brand/15 px-0.5 font-semibold text-brand">{match}</mark>
-      {after}
+      {parts.map((part, idx) =>
+        part && tokenSet.has(part.toLowerCase()) ? (
+          <mark key={idx} className="rounded-[2px] bg-brand/15 px-0.5 font-semibold text-brand">
+            {part}
+          </mark>
+        ) : (
+          <span key={idx}>{part}</span>
+        ),
+      )}
     </>
   )
 }
@@ -112,7 +131,12 @@ export function CommandPalette() {
   const channels = useChannels()
   const scope = useOptionalOpsWorkspace()
   const main = scope?.isMainInstance ?? true
+  const sub2Enabled = main && (scope?.sub2Connected ?? true)
   const showOverview = scope?.showOverview ?? false
+  const isDual = scope?.isDual ?? false
+  const selectedInstanceID = scope?.selectedInstanceID ?? "main"
+  const workspaceInstanceOptions = scope?.instances ?? []
+  const selectInstance = scope?.selectInstance
   const pageCommands = useRegisteredPageCommands()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
@@ -225,11 +249,36 @@ export function CommandPalette() {
       },
     ]
 
+    const instanceItems: PaletteCommand[] =
+      isDual && selectInstance && workspaceInstanceOptions.length > 1
+        ? workspaceInstanceOptions.map((inst) => ({
+            id: `instance:${inst.id}`,
+            group: "切换实例",
+            title: `切换到 ${inst.label}`,
+            subtitle:
+              inst.id === selectedInstanceID
+                ? `${inst.kind === "sub2api" ? "Sub2API" : "NewAPI"} · 当前工作区实例`
+                : `将工作区上下文切换至 ${inst.label}`,
+            keywords: `instance switch 切换 实例 站点 ${inst.label} ${inst.kind}`,
+            icon: ArrowLeftRight,
+            action: () => {
+              selectInstance(inst.id)
+              setOpen(false)
+            },
+          }))
+        : []
+
     const routeShortcuts: Record<string, string[]> = {
       "/": ["G", "H"],
       "/autopilot": ["G", "A"],
       "/channels/key-hub": ["G", "K"],
+      "/channels/models": ["G", "M"],
       "/channels": ["G", "C"],
+      "/scheduler?tab=rates": ["G", "P"],
+      "/scheduler": ["G", "D"],
+      "/analysis": ["G", "B"],
+      "/ledger": ["G", "L"],
+      "/security": ["G", "X"],
       "/runtime": ["G", "R"],
       "/status": ["G", "S"],
       "/settings": ["G", ","],
@@ -299,18 +348,52 @@ export function CommandPalette() {
       },
     ]
 
-    const channelItems: PaletteCommand[] = (channels.data ?? []).map((ch) => ({
-      id: `channel:${ch.id}`,
-      group: "上游渠道",
-      title: ch.name,
-      subtitle: `${channelTypeLabel(ch.type)} · 折扣系数 ${ch.discount_rate ?? 1} · 打开单渠道密钥`,
-      keywords: `channel 渠道 密钥 ${ch.name} ${ch.site_url} ${ch.type}`,
-      icon: Server,
-      action: () => goTo(`/channels/keys?channel_id=${ch.id}`),
-    }))
+    const channelItems: PaletteCommand[] = (channels.data ?? []).map((ch) => {
+      const supportsKeys = ch.type === "newapi" || ch.type === "sub2api"
+      return {
+        id: `channel:${ch.id}`,
+        group: "上游渠道",
+        title: ch.name,
+        subtitle: `${channelTypeLabel(ch.type)} · 折扣系数 ${ch.discount_rate ?? 1} · ${supportsKeys ? "打开单渠道密钥" : "定位渠道卡片"}`,
+        keywords: `channel 渠道 ${supportsKeys ? "密钥 " : ""}${ch.name} ${ch.site_url} ${ch.type}`,
+        icon: Server,
+        action: () =>
+          goTo(
+            supportsKeys
+              ? `/channels/keys?channel_id=${ch.id}`
+              : `/channels?q=${encodeURIComponent(ch.name)}`,
+          ),
+      }
+    })
 
-    return [...contextItems, ...intentItems.filter(item => main || !["intent:p0-stop-loss", "intent:single-provider"].includes(item.id)), ...routes, ...quickActions, ...channelItems]
-  }, [main, showOverview, channels.data, density, goTo, location.pathname, pageCommands, resolvedTheme, setDensity, setTheme, triggerRefresh])
+    const sub2OnlyIntents = new Set([
+      "intent:p0-stop-loss",
+      "intent:single-provider",
+      "intent:arbitrage-keys",
+      "intent:official-status",
+      "intent:profit-cashflow",
+    ])
+    const availableIntents = intentItems.filter((item) => sub2Enabled || !sub2OnlyIntents.has(item.id))
+
+    return [...contextItems, ...instanceItems, ...availableIntents, ...routes, ...quickActions, ...channelItems]
+  }, [
+    main,
+    sub2Enabled,
+    showOverview,
+    isDual,
+    selectedInstanceID,
+    workspaceInstanceOptions,
+    selectInstance,
+    channels.data,
+    density,
+    goTo,
+    location.pathname,
+    pageCommands,
+    resolvedTheme,
+    setDensity,
+    setTheme,
+    triggerRefresh,
+  ])
 
   const allCommands = useMemo<PaletteCommand[]>(() => {
     if (query.trim().length > 0 || recentIDs.length === 0) return baseCommands
@@ -348,6 +431,16 @@ export function CommandPalette() {
     }
     return allCommands.filter((item) => matchesMultiTokenQuery(item, trimmed))
   }, [allCommands, query])
+
+  const zeroResultSuggestions = useMemo(() => {
+    const trimmed = query.trim()
+    if (!trimmed || filtered.length > 0) return []
+    return findZeroResultSuggestions(trimmed, allCommands, {
+      limit: 4,
+      minScore: 0.25,
+      getText: (item) => [item.title, item.subtitle ?? "", item.keywords],
+    })
+  }, [allCommands, filtered.length, query])
 
   const runCommand = useCallback((cmd: PaletteCommand) => {
     const canonicalID = cmd.id.startsWith("recent:") ? cmd.id.slice(7) : cmd.id
@@ -432,11 +525,31 @@ export function CommandPalette() {
 
         <div id="ops-command-palette-list" className="max-h-[400px] overflow-y-auto overscroll-contain p-2">
           {grouped.length === 0 ? (
-            <div className="space-y-3 py-8 text-center">
+            <div className="space-y-3 py-6 text-center">
               <div className="space-y-1">
                 <p className="text-sm font-medium text-foreground">未找到匹配的页面、意图或渠道</p>
                 <p className="text-xs text-muted-foreground">试试输入「止损」「低价」「清理」「排障」「对账」或渠道关键词</p>
               </div>
+              {zeroResultSuggestions.length > 0 ? (
+                <div className="mx-auto max-w-md space-y-1 px-2 text-left">
+                  <p className="px-2 text-[0.75rem] font-medium text-muted-foreground">你是不是想找：</p>
+                  {zeroResultSuggestions.map((item) => {
+                    const Icon = item.icon
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => runCommand(item)}
+                        className="flex w-full cursor-pointer items-center gap-2.5 rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5 text-left transition-colors hover:border-brand/40 hover:bg-accent/60"
+                      >
+                        <Icon className="size-3.5 shrink-0 text-brand" />
+                        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{item.title}</span>
+                        <span className="shrink-0 text-[0.7rem] text-muted-foreground">{item.group}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : null}
               <div className="flex flex-wrap items-center justify-center gap-2">
                 {query.trim() ? (
                   <button

@@ -1,7 +1,7 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
-import { Link, Navigate, useSearchParams } from "react-router-dom"
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { Navigate, useSearchParams } from "react-router-dom"
 import { AlertTriangle, Database, KeyRound, Plus, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -26,7 +26,7 @@ import type {
   ChannelKeyWorkspaceResponse,
 } from "@/lib/api-types"
 import { copyText } from "@/lib/clipboard"
-import { channelTypeLabel, money } from "@/lib/format"
+import { formatChannelDisplayName } from "@/lib/format"
 import {
   localDateTimeToISO,
   optionalFloat,
@@ -37,6 +37,7 @@ import {
 import { useOpsWorkspace } from "@/lib/ops-workspace-context"
 import { usePageCommands, type PageContextCommand } from "@/lib/page-context-actions"
 import { useChannels, useSystemCapabilities } from "@/lib/queries"
+import { useManualRefreshTick } from "@/lib/refresh-context"
 import { useManualRefresh } from "@/lib/use-manual-refresh"
 import { cn } from "@/lib/utils"
 import {
@@ -190,13 +191,23 @@ function ChannelKeyWorkspace() {
   const [bulkDeleteRunning, setBulkDeleteRunning] = useState(false)
   const [bulkDeleteProgress, setBulkDeleteProgress] = useState<BulkRunResult | null>(null)
 
+  const workspaceAbortRef = useRef<AbortController | null>(null)
+  const workspaceSeqRef = useRef(0)
+
   const loadWorkspace = useCallback(async (channelID: number, syncRates = false) => {
+    workspaceAbortRef.current?.abort()
+    const controller = new AbortController()
+    workspaceAbortRef.current = controller
+    const seq = ++workspaceSeqRef.current
     if (syncRates) setSyncingRates(true)
     else setLoading(true)
     setError(null)
     try {
       const suffix = syncRates ? "?sync_rates=1" : ""
-      const res = await apiFetch<ChannelKeyWorkspaceResponse>(`/channels/${channelID}/keys-workspace${suffix}`)
+      const res = await apiFetch<ChannelKeyWorkspaceResponse>(`/channels/${channelID}/keys-workspace${suffix}`, {
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || seq !== workspaceSeqRef.current) return
       setWorkspace(res)
       setSelectedKeyIDs((prev) => prev.filter((id) => res.items.some((item) => item.id === id)))
       if (syncRates) {
@@ -208,12 +219,22 @@ function ChannelKeyWorkspace() {
       }
     } catch (e) {
       const err = e as Error
+      if (err?.name === "AbortError" || controller.signal.aborted || seq !== workspaceSeqRef.current) return
       setError(err.message || "加载渠道密钥失败")
     } finally {
-      setLoading(false)
-      setSyncingRates(false)
+      if (seq === workspaceSeqRef.current) {
+        setLoading(false)
+        setSyncingRates(false)
+      }
     }
   }, [])
+
+  useEffect(() => () => {
+    workspaceAbortRef.current?.abort()
+  }, [])
+
+  const manualRefreshTick = useManualRefreshTick()
+  const lastManualTickRef = useRef(manualRefreshTick)
 
   useEffect(() => {
     setRevealedKeys({})
@@ -224,6 +245,14 @@ function ChannelKeyWorkspace() {
       setWorkspace(null)
     }
   }, [loadWorkspace, workspaceEnabled, selectedChannelID])
+
+  useEffect(() => {
+    if (manualRefreshTick === lastManualTickRef.current) return
+    lastManualTickRef.current = manualRefreshTick
+    if (workspaceEnabled && selectedChannelID != null) {
+      void loadWorkspace(selectedChannelID, false)
+    }
+  }, [manualRefreshTick, loadWorkspace, workspaceEnabled, selectedChannelID])
 
   const { refreshing: manualRefreshing, triggerRefresh } = useManualRefresh({
     onRefresh: async () => {
@@ -1089,26 +1118,17 @@ function ChannelKeyWorkspace() {
             />
             {channelList.length > 0 ? (
               <Select value={selectedChannelID != null ? String(selectedChannelID) : ""} onValueChange={handleSelectChannel}>
-                <SelectTrigger className="h-8 w-56 bg-background text-xs sm:w-64" aria-label="选择上游渠道">
+                <SelectTrigger className="h-8 w-44 bg-background text-xs sm:w-48" aria-label="选择上游渠道">
                   <SelectValue placeholder="选择渠道" />
                 </SelectTrigger>
                 <SelectContent>
                   {channelList.map((c) => (
                     <SelectItem key={c.id} value={String(c.id)}>
-                      {c.name} · {channelTypeLabel(c.type)}
+                      {formatChannelDisplayName(c.name, c.type)}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
-            ) : null}
-            {channel ? (
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {channelTypeLabel(channel.type)}
-                {channel.last_balance != null ? ` · 余额 ${money(channel.last_balance)}` : ""}
-                {workspace
-                  ? ` · ${workspace.summary.total_keys} 密钥（已接入 ${workspace.summary.synced_keys}）· ${workspace.summary.upstream_group_count} 分组`
-                  : ""}
-              </span>
             ) : null}
           </>
         }
@@ -1117,12 +1137,6 @@ function ChannelKeyWorkspace() {
         refreshDisabled={!selectedChannelID}
         actions={
           <>
-            <Button asChild variant="outline" size="sm" className="h-8 shrink-0 gap-1.5 rounded-[var(--ui-radius)] text-xs">
-              <Link to="/channels/key-hub">
-                <Database className="size-3.5" />
-                全网密钥池
-              </Link>
-            </Button>
             <Button
               type="button"
               variant="outline"

@@ -63,7 +63,7 @@ export function KpiMetricCard({
         disabled={disabled}
         onClick={onClick}
         className={cn(
-          "ops-card-motion ops-surface text-card-foreground flex w-full cursor-pointer flex-col rounded-[var(--ui-panel-radius)] border border-border/70 py-0 text-left shadow-none transition-all",
+          "ops-card-motion ops-surface text-card-foreground flex w-full cursor-pointer flex-col rounded-[var(--ui-panel-radius)] border border-border/70 py-0 text-left shadow-none transition-[color,background-color,border-color,transform,box-shadow]",
           "hover:border-brand/45 hover:bg-accent/35 active:scale-[0.99]",
           "focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
           "disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
@@ -81,10 +81,10 @@ export function KpiMetricCard({
             {value}
           </span>
           {hint != null || showProgress ? (
-            <span className="flex items-center justify-between gap-2 text-[0.75rem] text-muted-foreground">
+            <span className="flex items-center justify-between gap-1.5 text-[0.75rem] text-muted-foreground">
               <span className="truncate">{hint}</span>
               {showProgress ? (
-                <span className="h-1 w-14 shrink-0 overflow-hidden rounded-full bg-muted/60" aria-hidden="true">
+                <span className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-muted/60 xl:w-14" aria-hidden="true">
                   <span
                     className={cn("block h-full rounded-full bg-brand/80 transition-[width] duration-300 ease-out", progressClassName)}
                     style={{ width: `${clampedPercent}%` }}
@@ -112,10 +112,10 @@ export function KpiMetricCard({
           {value}
         </p>
         {hint != null || showProgress ? (
-          <div className="flex items-center justify-between gap-2 text-[0.75rem] text-muted-foreground">
+          <div className="flex items-center justify-between gap-1.5 text-[0.75rem] text-muted-foreground">
             <span className="truncate">{hint}</span>
             {showProgress ? (
-              <span className="h-1 w-14 shrink-0 overflow-hidden rounded-full bg-muted/60" aria-hidden="true">
+              <span className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-muted/60 xl:w-14" aria-hidden="true">
                 <span
                   className={cn("block h-full rounded-full bg-brand/80 transition-[width] duration-300 ease-out", progressClassName)}
                   style={{ width: `${clampedPercent}%` }}

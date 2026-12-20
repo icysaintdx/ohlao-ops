@@ -342,6 +342,23 @@ export default function AnalysisPage() {
               options={ANALYSIS_RANGE_OPTIONS}
               ariaLabel="经营分析时间范围"
             />
+            {analysisRange === "today" ? (
+              <Badge
+                variant="outline"
+                className="h-7 rounded-[var(--ui-radius)] border-warning/40 bg-warning/10 px-2 text-xs font-medium text-warning"
+                title="实时数据随请求持续变化，不含外购号池/月度分摊成本；正式入账请切换到历史日期或财务核账"
+              >
+                实时估值口径 · 未日结 · 不含外购分摊
+              </Badge>
+            ) : (
+              <Badge
+                variant="outline"
+                className="h-7 rounded-[var(--ui-radius)] border-success/35 bg-success/10 px-2 text-xs font-medium text-success"
+                title="基于已冻结/可复核的日结账本汇总，含渠道采购与外购分摊成本"
+              >
+                已确认日结账本口径
+              </Badge>
+            )}
             {analysisRange === "custom" ? (
               <DateRangePickerPopover
                 ariaLabel="分析自定义日期范围"
@@ -390,7 +407,17 @@ export default function AnalysisPage() {
             <div>
               <CardTitle className="text-sm font-semibold">消耗核算口径</CardTitle>
             </div>
-            <Badge variant="outline" className="shrink-0 whitespace-nowrap text-[0.75rem]">Accrual / Usage</Badge>
+            <Badge
+              variant="outline"
+              className={cn(
+                "shrink-0 whitespace-nowrap text-[0.75rem]",
+                analysisRange === "today"
+                  ? "border-warning/35 bg-warning/10 text-warning"
+                  : "border-success/30 bg-success/5 text-success",
+              )}
+            >
+              {analysisRange === "today" ? "今日实时估值 · Accrual" : "历史日结账本 · Accrual"}
+            </Badge>
           </CardHeader>
           <CardContent className="space-y-2.5 px-4 py-3">
             <div className="ops-track-metrics">
@@ -421,12 +448,12 @@ export default function AnalysisPage() {
             {!costNotice && (accrualRevenue > 0 || accrualCost > 0) ? (
               <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted/50" aria-hidden="true">
                 <span
-                  className="h-full bg-warning/80 transition-all"
+                  className="h-full bg-warning/80 transition-[width,opacity]"
                   style={{ width: `${Math.min(100, Math.round((accrualCost / Math.max(accrualRevenue, accrualCost, 0.01)) * 100))}%` }}
                 />
                 {accrualProfit > 0 ? (
                   <span
-                    className="h-full bg-success/80 transition-all"
+                    className="h-full bg-success/80 transition-[width,opacity]"
                     style={{ width: `${Math.max(0, Math.round((accrualProfit / Math.max(accrualRevenue, 0.01)) * 100))}%` }}
                   />
                 ) : null}
@@ -537,16 +564,16 @@ export default function AnalysisPage() {
               </div>
             </div>
             {cashflowData ? (
-              <div className="grid grid-cols-2 gap-1.5 rounded-[var(--ui-radius)] border border-border/60 bg-muted/20 px-2.5 py-1.5 text-[0.75rem] text-muted-foreground sm:grid-cols-4">
-                <span>在线支付 {money(onlineRevenue)}（{onlineOrders} 笔）</span>
-                <span className={cashflowInclusions.includeCDK ? "text-foreground" : "opacity-60"}>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[var(--ui-radius)] border border-border/60 bg-muted/20 px-2.5 py-1.5 text-[0.75rem] text-muted-foreground">
+                <span className="whitespace-nowrap">在线支付 {money(onlineRevenue)}（{onlineOrders} 笔）</span>
+                <span className={cn("whitespace-nowrap", cashflowInclusions.includeCDK ? "text-foreground" : "opacity-60")}>
                   CDK 兑换 {money(cdkRevenue)}（{cdkOrders} 笔）{cashflowInclusions.includeCDK ? "" : "· 未计入"}
                 </span>
-                <span className={cashflowInclusions.includeAdminManual ? "text-foreground" : "opacity-60"}>
+                <span className={cn("whitespace-nowrap", cashflowInclusions.includeAdminManual ? "text-foreground" : "opacity-60")}>
                   管理员手动 {money(adminManualRevenue)}（{adminManualOrders} 笔）{cashflowInclusions.includeAdminManual ? "" : "· 未计入"}
                 </span>
                 <span
-                  className={cashflowInclusions.includeBonus ? "text-foreground" : "opacity-75"}
+                  className={cn("whitespace-nowrap", cashflowInclusions.includeBonus ? "text-foreground" : "opacity-75")}
                   title={`含返现转入 ${money(cashIn?.affiliate_transfer_amount ?? 0)}、满赠 ${money(cashIn?.order_bonus_amount ?? 0)}、优惠码 ${money(cashIn?.promo_bonus_amount ?? 0)}`}
                 >
                   赠金 {money(bonusCreditTotal)}（{bonusCreditRecords} 笔）{cashflowInclusions.includeBonus ? "· 已计入" : "· 仅展示"}
@@ -556,14 +583,14 @@ export default function AnalysisPage() {
             {cashflowData && (effectiveCashIn > 0 || totalCashOut > 0) ? (
               <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted/50" aria-hidden="true">
                 <span
-                  className="h-full bg-warning/80 transition-all"
+                  className="h-full bg-warning/80 transition-[width,opacity]"
                   style={{
                     width: `${Math.min(100, Math.round((totalCashOut / Math.max(effectiveCashIn, totalCashOut, 0.01)) * 100))}%`,
                   }}
                 />
                 {effectiveNetCashflow > 0 ? (
                   <span
-                    className="h-full bg-success/80 transition-all"
+                    className="h-full bg-success/80 transition-[width,opacity]"
                     style={{
                       width: `${Math.max(0, Math.round((effectiveNetCashflow / Math.max(effectiveCashIn, 0.01)) * 100))}%`,
                     }}

@@ -208,7 +208,7 @@ func (s *Service) Run(ctx context.Context) error {
 		m := bundle.Metrics[account.ID]
 		applyEWMAAndStickyGrace(row, &m, now)
 		bundle.Metrics[account.ID] = m
-		if isOperatorDisabled(account) {
+		if isOperatorDisabled(account, row) {
 			decisions = append(decisions, evaluateDisabledAccount(account, row, m))
 			continue
 		}
@@ -428,7 +428,7 @@ func (s *Service) applyLowBalanceSignals(ctx context.Context, accounts []account
 	}
 	var channels []storage.Channel
 	if err := s.opsDB.WithContext(ctx).
-		Where("monitor_enabled = ? AND balance_threshold > 0 AND last_balance IS NOT NULL AND last_balance <= balance_threshold", true).
+		Where("instance_id = ? AND archived_at IS NULL AND monitor_enabled = ? AND balance_threshold > 0 AND last_balance IS NOT NULL AND last_balance <= balance_threshold", "main", true).
 		Find(&channels).Error; err != nil {
 		if s.log != nil {
 			s.log.Warn("load low-balance channels for adaptive guard", "err", err)
@@ -586,8 +586,14 @@ func evaluateDisabledAccount(account accountSnapshot, row storage.AdaptiveDispat
 	}
 }
 
-func isOperatorDisabled(account accountSnapshot) bool {
-	return account.Status != "active" || !account.Schedulable
+func isOperatorDisabled(account accountSnapshot, row storage.AdaptiveDispatchState) bool {
+	if account.Status != "active" {
+		return true
+	}
+	if !account.Schedulable {
+		return !(row.PauseApplied || strings.HasPrefix(strings.TrimSpace(account.TempReason), autoPausePrefix))
+	}
+	return false
 }
 
 func evaluateAccount(policy Policy, account accountSnapshot, row storage.AdaptiveDispatchState, metrics Metrics, now time.Time) decision {
@@ -705,7 +711,7 @@ func (s *Service) apply(
 	plan := s.planAction(account, *row, evaluation, metrics, availableByGroup, now)
 	recordPlannedState(row, account, plan, now)
 
-	if isOperatorDisabled(account) {
+	if isOperatorDisabled(account, *row) {
 		row.LastAction = "inactive_skip"
 		return nil
 	}
@@ -775,13 +781,13 @@ func (s *Service) planAction(account accountSnapshot, row storage.AdaptiveDispat
 		effectiveMode = "full"
 	}
 	pauseApplied := row.PauseApplied
-	pauseOwned := strings.HasPrefix(strings.TrimSpace(account.TempReason), autoPausePrefix)
+	pauseOwned := strings.HasPrefix(strings.TrimSpace(account.TempReason), autoPausePrefix) || (!account.Schedulable && pauseApplied)
 	if effectiveMode == "full" {
 		plan.pauseCandidate = evaluation.State == StateOpen && s.cfg.AutoPause && !pauseApplied && (account.TempUntil == nil || !account.TempUntil.After(now))
 	}
 	shouldRecoverPause := evaluation.State != StateOpen || s.cfg.Mode != "full" || !s.cfg.AutoPause
 	plan.recoveryCandidate = shouldRecoverPause && s.cfg.AutoRecover && pauseApplied && pauseOwned
-	if isOperatorDisabled(account) {
+	if isOperatorDisabled(account, row) {
 		return actionPlan{
 			targetPriority:    account.Priority,
 			proposedAvailable: false,
@@ -1309,7 +1315,7 @@ func loadEconomicSignals(ctx context.Context, opsDB *gorm.DB, accounts []account
 	}
 
 	var channels []storage.Channel
-	if err := opsDB.WithContext(ctx).Where("archived_at IS NULL").Find(&channels).Error; err != nil {
+	if err := opsDB.WithContext(ctx).Where("instance_id = ? AND archived_at IS NULL", "main").Find(&channels).Error; err != nil {
 		return signals, err
 	}
 	discountByChannelID := make(map[uint]float64, len(channels))
@@ -1688,7 +1694,9 @@ func applyNativeCooldownSignals(accounts []accountSnapshot, metrics map[int64]Me
 		}
 		pick(account.RateLimitResetAt, "rate_limit")
 		pick(account.OverloadUntil, "overload")
-		pick(account.TempUntil, "temp_unschedulable")
+		if !strings.HasPrefix(strings.TrimSpace(account.TempReason), autoPausePrefix) {
+			pick(account.TempUntil, "temp_unschedulable")
+		}
 		if until == nil && account.AutoPauseOnExpired && account.ExpiresAt != nil && !account.ExpiresAt.IsZero() && !account.ExpiresAt.After(now) {
 			cp := *account.ExpiresAt
 			until = &cp

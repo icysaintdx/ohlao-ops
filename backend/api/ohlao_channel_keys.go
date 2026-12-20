@@ -401,6 +401,7 @@ func syncChannelKeyRates(c *gin.Context, d *Deps) {
 			fail(c, http.StatusBadRequest, rErr)
 			return
 		}
+		invalidateChannelRelatedCaches(ctx, d, id)
 	}
 	groupsRaw, err := d.ChannelSvc.ListAPIKeyGroups(ctx, id)
 	if err != nil {
@@ -554,6 +555,7 @@ func provisionChannelKeyToSub2API(c *gin.Context, d *Deps) {
 	}
 
 	if !in.SyncToSub2API {
+		invalidateChannelRelatedCaches(ctx, d, id)
 		c.JSON(http.StatusOK, gin.H{"data": channelKeyProvisionResponse{
 			UpstreamKey: &respKey,
 			Partial:     false,
@@ -562,6 +564,7 @@ func provisionChannelKeyToSub2API(c *gin.Context, d *Deps) {
 	}
 
 	if !isPlaintextAPIKey(plainKey) {
+		invalidateChannelRelatedCaches(ctx, d, id)
 		c.JSON(http.StatusOK, gin.H{"data": channelKeyProvisionResponse{
 			UpstreamKey: &respKey,
 			Partial:     true,
@@ -586,6 +589,7 @@ func provisionChannelKeyToSub2API(c *gin.Context, d *Deps) {
 	idemKey := fmt.Sprintf("ohlao-ops-provision-%d-%d", id, created.ID)
 	account, sErr := adminClient.CreateAccount(ctx, req, idemKey)
 	if sErr != nil {
+		invalidateChannelRelatedCaches(ctx, d, id)
 		var conflict *sub2api.MixedChannelConflictError
 		isConflict := errors.As(sErr, &conflict)
 		c.JSON(http.StatusOK, gin.H{"data": channelKeyProvisionResponse{
@@ -604,6 +608,7 @@ func provisionChannelKeyToSub2API(c *gin.Context, d *Deps) {
 		_ = probeAndFillNewAccountModelMapping(ctx, account.ID, req.Platform, baseURL, plainKey)
 	}
 
+	invalidateChannelRelatedCaches(ctx, d, id)
 	c.JSON(http.StatusOK, gin.H{"data": channelKeyProvisionResponse{
 		UpstreamKey:    &respKey,
 		Sub2APIAccount: account,
@@ -752,6 +757,7 @@ func syncExistingChannelKeyToSub2API(c *gin.Context, d *Deps) {
 		_ = probeAndFillNewAccountModelMapping(ctx, account.ID, req.Platform, baseURL, plainKey)
 	}
 
+	invalidateChannelRelatedCaches(ctx, d, id)
 	c.JSON(http.StatusOK, gin.H{"data": account})
 }
 
@@ -759,7 +765,8 @@ func updateChannelKeySub2APIAccountGroups(c *gin.Context, d *Deps) {
 	if !allowSub2Target(c, d) {
 		return
 	}
-	if _, err := uintParam(c, "id"); err != nil {
+	channelID, err := uintParam(c, "id")
+	if err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
@@ -795,6 +802,7 @@ func updateChannelKeySub2APIAccountGroups(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	invalidateChannelRelatedCaches(ctx, d, channelID)
 	c.JSON(http.StatusOK, gin.H{"data": account})
 }
 
@@ -874,6 +882,7 @@ func deleteChannelKeyWithSub2APISync(c *gin.Context, d *Deps) {
 	}
 	invalidateChannelAPIKeysCache(id)
 	deleteOHLaoRevealedAPIKeyEntry(id, keyID)
+	invalidateChannelRelatedCaches(ctx, d, id)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 

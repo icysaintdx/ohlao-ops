@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
+import { isUndoHotkeyEvent } from "@ai-design-system/effects"
 import { useTriggerRefresh } from "@/lib/refresh-context"
+import { triggerLatestUndo } from "@/lib/undo-stack"
 import { runViewTransition } from "@/lib/view-transition"
 
 interface ChordRoute {
@@ -15,7 +17,13 @@ export const CHORD_NAV_ROUTES: readonly ChordRoute[] = [
   { key: "h", display: "H", label: "工作台", path: "/" },
   { key: "a", display: "A", label: "智能调控", path: "/autopilot" },
   { key: "k", display: "K", label: "密钥池", path: "/channels/key-hub" },
+  { key: "m", display: "M", label: "模型广场", path: "/channels/models" },
   { key: "c", display: "C", label: "渠道列表", path: "/channels" },
+  { key: "p", display: "P", label: "倍率守卫", path: "/scheduler?tab=rates" },
+  { key: "d", display: "D", label: "分组运营", path: "/scheduler" },
+  { key: "b", display: "B", label: "经营分析", path: "/analysis" },
+  { key: "l", display: "L", label: "经营账本", path: "/ledger" },
+  { key: "x", display: "X", label: "安全防护", path: "/security" },
   { key: "r", display: "R", label: "运行总览", path: "/runtime" },
   { key: "s", display: "S", label: "状态监控", path: "/status" },
   { key: ",", display: ",", label: "系统设置", path: "/settings" },
@@ -71,7 +79,14 @@ export function KeyboardNavigationLayer() {
     }
 
     function handleKeyDown(event: KeyboardEvent) {
+      if (isUndoHotkeyEvent(event)) {
+        if (!hasOpenModal() && triggerLatestUndo()) {
+          event.preventDefault()
+        }
+        return
+      }
       if (event.metaKey || event.ctrlKey || event.altKey) return
+      if (event.isComposing || event.keyCode === 229) return
       if (isEditableElement(event.target)) return
       if (hasOpenModal()) {
         if (chordTimerRef.current !== null) clearChord()

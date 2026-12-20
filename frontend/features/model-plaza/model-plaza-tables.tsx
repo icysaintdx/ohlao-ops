@@ -28,6 +28,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { money, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import {
@@ -92,6 +93,9 @@ export function ChangeBadge({
   )
 }
 
+const CN_MODEL_1TO1_HINT =
+  "国产大模型默认按人民币面值 1:1 计入平台额度核验（例如 ¥2/¥8 直接记为 2/8），不按外汇牌价折算美元"
+
 function StandardPriceBlock({ offer }: { offer: EnrichedUpstreamModelOffer }) {
   const std = formatStandardOfferPrice(offer)
   return (
@@ -123,20 +127,33 @@ function StandardPriceBlock({ offer }: { offer: EnrichedUpstreamModelOffer }) {
             <span>{std.mismatchLabel}</span>
           </span>
         ) : std.isPeakValley ? (
-          <Badge
-            variant="outline"
-            className="rounded-[var(--ui-radius)] border-info/35 bg-info/10 px-1.5 py-0 text-[0.68rem] font-medium text-info"
-            title={offer.price_vs_official_note || "主站合法峰谷官价档"}
-          >
-            {std.peakValleyLabel ?? "峰谷官价"}
-          </Badge>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Badge
+                variant="outline"
+                className="cursor-help rounded-[var(--ui-radius)] border-info/35 bg-info/10 px-1.5 py-0 text-[0.68rem] font-medium text-info"
+                title={offer.price_vs_official_note || "主站合法峰谷官价档"}
+              >
+                {std.peakValleyLabel ?? "峰谷官价"}
+              </Badge>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs">
+              {offer.price_vs_official_note || "该价格命中主站配置的合法峰谷官价档，不视为偏离官价"}
+            </TooltipContent>
+          </Tooltip>
         ) : std.cnTag ? (
-          <Badge
-            variant="outline"
-            className="rounded-[var(--ui-radius)] border-brand/25 bg-brand/6 px-1.5 py-0 text-[0.68rem] font-normal text-brand"
-          >
-            {std.cnTag}
-          </Badge>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Badge
+                variant="outline"
+                className="cursor-help rounded-[var(--ui-radius)] border-brand/25 bg-brand/6 px-1.5 py-0 text-[0.68rem] font-normal text-brand"
+                title={CN_MODEL_1TO1_HINT}
+              >
+                {std.cnTag}
+              </Badge>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs">{CN_MODEL_1TO1_HINT}</TooltipContent>
+          </Tooltip>
         ) : null}
       </div>
       {std.secondary ? (
@@ -195,27 +212,44 @@ function GroupRatioBlock({ offer }: { offer: EnrichedUpstreamModelOffer }) {
   )
 }
 
-function OfferLinkageBadge({ offer }: { offer: EnrichedUpstreamModelOffer }) {
+function OfferLinkageBadge({
+  offer,
+  isMainInstance = true,
+}: {
+  offer: EnrichedUpstreamModelOffer
+  isMainInstance?: boolean
+}) {
   const health = offer.key_health_flag ? KEY_HEALTH_BADGE[offer.key_health_flag] : undefined
   const keyTooltip = offer.key_names?.length ? `纳管密钥：${offer.key_names.join("、")}` : undefined
+  const unitLabel = isMainInstance ? "号" : "渠道"
+
+  const healthBadge = health ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          className={cn("inline-flex cursor-help rounded-[var(--ui-radius)] border px-1.5 py-0.5 text-[0.7rem] font-medium", health.cls)}
+          title={health.hint}
+        >
+          {health.label}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">{health.hint}</TooltipContent>
+    </Tooltip>
+  ) : null
 
   if (offer.key_status === "linked") {
     return (
       <div className="flex flex-wrap items-center gap-1.5" title={keyTooltip}>
         <span className="inline-flex items-center gap-1 rounded-[var(--ui-radius)] border border-success/35 bg-success/10 px-2 py-0.5 text-xs font-medium text-success">
           <CheckCircle2 className="size-3 shrink-0" />
-          已接入 {offer.linked_account_count} 号
+          已接入 {offer.linked_account_count} {unitLabel}
         </span>
         {offer.standby_count > 0 ? (
           <Badge variant="outline" className="rounded-[var(--ui-radius)] border-brand/35 bg-brand/10 px-1.5 py-0.5 text-[0.7rem] text-brand">
             预备 {offer.standby_count}
           </Badge>
         ) : null}
-        {health ? (
-          <span className={cn("inline-flex rounded-[var(--ui-radius)] border px-1.5 py-0.5 text-[0.7rem] font-medium", health.cls)}>
-            {health.label}
-          </span>
-        ) : null}
+        {healthBadge}
       </div>
     )
   }
@@ -227,11 +261,7 @@ function OfferLinkageBadge({ offer }: { offer: EnrichedUpstreamModelOffer }) {
           <KeyRound className="size-3 shrink-0" />
           {offer.key_count} 把 Key 未接入
         </span>
-        {health ? (
-          <span className={cn("inline-flex rounded-[var(--ui-radius)] border px-1.5 py-0.5 text-[0.7rem] font-medium", health.cls)}>
-            {health.label}
-          </span>
-        ) : null}
+        {healthBadge}
       </div>
     )
   }
@@ -246,9 +276,11 @@ function OfferLinkageBadge({ offer }: { offer: EnrichedUpstreamModelOffer }) {
 function OfferQuickActions({
   offer,
   onOpenCalculator,
+  sub2Enabled = true,
 }: {
   offer: EnrichedUpstreamModelOffer
   onOpenCalculator?: (offer: EnrichedUpstreamModelOffer) => void
+  sub2Enabled?: boolean
 }) {
   const keysTo = buildChannelKeysLink(offer.ChannelID, offer.GroupName)
   const hubTo = buildKeyHubLink(offer.ChannelName, offer.GroupName)
@@ -260,13 +292,13 @@ function OfferQuickActions({
 
   return (
     <div className="flex flex-wrap items-center justify-end gap-1">
-      {canConvertToSecond ? (
+{canConvertToSecond ? (
         <Button
           type="button"
           variant="outline"
           size="sm"
           className="h-7 gap-1 rounded-[var(--ui-radius)] px-2 text-xs"
-title="用该渠道、分组、模型打开媒体计价换算器（视频 / 图片 / 音频）"
+          title="用该渠道、分组、模型打开媒体计价换算器（视频 / 图片 / 音频）"
           onClick={() => onOpenCalculator?.(offer)}
         >
           <Calculator className="size-3" />
@@ -274,7 +306,7 @@ title="用该渠道、分组、模型打开媒体计价换算器（视频 / 图�
         </Button>
       ) : null}
       {offer.key_status !== "none" ? (
-        <Button asChild variant="outline" size="sm" className="h-7 gap-1 rounded-[var(--ui-radius)] px-2 text-xs">
+        <Button asChild variant="outline" size="sm" className="h-7 gap-1 rounded-[var(--ui-radius)] px-1.5 text-xs">
           <RouterSafeLink to={hubTo} title="前往全网密钥池定位该渠道分组的纳管密钥">
             <Database className="size-3" />
             密钥池
@@ -285,7 +317,7 @@ title="用该渠道、分组、模型打开媒体计价换算器（视频 / 图�
         asChild
         variant={offer.key_status === "none" && offer.is_cheapest ? "default" : "outline"}
         size="sm"
-        className="h-7 gap-1 rounded-[var(--ui-radius)] px-2 text-xs"
+        className="h-7 gap-1 rounded-[var(--ui-radius)] px-1.5 text-xs"
       >
         <RouterSafeLink
           to={keysTo}
@@ -299,11 +331,13 @@ title="用该渠道、分组、模型打开媒体计价换算器（视频 / 图�
           {offer.key_status === "none" ? "去建 Key" : "管 Key"}
         </RouterSafeLink>
       </Button>
-      <Button asChild variant="ghost" size="icon-sm" className="size-7 rounded-[var(--ui-radius)] text-muted-foreground hover:text-foreground">
-        <RouterSafeLink to={pricingTo} title={`前往上游倍率核验查看「${offer.ChannelName}」实扣与毛利`}>
-          <Coins className="size-3.5" />
-        </RouterSafeLink>
-      </Button>
+      {sub2Enabled ? (
+        <Button asChild variant="ghost" size="icon-sm" className="size-7 rounded-[var(--ui-radius)] text-muted-foreground hover:text-foreground">
+          <RouterSafeLink to={pricingTo} title={`前往实扣成本核验查看「${offer.ChannelName}」实扣与毛利`}>
+            <Coins className="size-3.5" />
+          </RouterSafeLink>
+        </Button>
+      ) : null}
     </div>
   )
 }
@@ -313,21 +347,26 @@ export function AggregatedModelsTable({
   expandedKeys,
   onToggleExpand,
   onOpenCalculator,
+  isMainInstance = true,
+  sub2Enabled = true,
 }: {
   items: AggregatedUpstreamModel[]
   expandedKeys: Set<string>
   onToggleExpand: (modelKey: string) => void
   onOpenCalculator?: (offer: EnrichedUpstreamModelOffer) => void
+  isMainInstance?: boolean
+  sub2Enabled?: boolean
 }) {
   return (
-    <div className="rounded-[var(--ui-radius)] border border-border/70">
-      <Table className="w-full min-w-[1080px] table-fixed" ariaLabel="上游模型聚合比价表">
+    <TooltipProvider delayDuration={180}>
+      <div className="rounded-[var(--ui-radius)] border border-border/70">
+      <Table className="w-full min-w-[860px] table-fixed" ariaLabel="上游模型聚合比价表">
         <colgroup>
-          <col className="w-[25%]" />
-          <col className="w-[19%]" />
-          <col className="w-[15%]" />
+          <col className="w-[26%]" />
           <col className="w-[18%]" />
-          <col className="w-[12%]" />
+          <col className="w-[15%]" />
+          <col className="w-[17%]" />
+          <col className="w-[13%]" />
           <col className="w-[11%]" />
         </colgroup>
         <TableHeader className="bg-muted/35">
@@ -408,12 +447,19 @@ export function AggregatedModelsTable({
                         {CATEGORY_LABELS[item.category] ?? item.category ?? "文本"}
                       </Badge>
                       {item.is_cn_model ? (
-                        <Badge
-                          variant="outline"
-                          className="rounded-[var(--ui-radius)] border-brand/25 bg-brand/6 px-1.5 py-0 text-[0.68rem] font-normal text-brand"
-                        >
-                          国模 1:1
-                        </Badge>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Badge
+                              variant="outline"
+                              className="cursor-help rounded-[var(--ui-radius)] border-brand/25 bg-brand/6 px-1.5 py-0 text-[0.68rem] font-normal text-brand"
+                              title={CN_MODEL_1TO1_HINT}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              国模 1:1
+                            </Badge>
+                          </TooltipTrigger>
+                          <TooltipContent className="max-w-xs">{CN_MODEL_1TO1_HINT}</TooltipContent>
+                        </Tooltip>
                       ) : null}
                       {item.has_price_mismatch ? (
                         <span
@@ -578,13 +624,13 @@ export function AggregatedModelsTable({
                         </div>
 
                         <div className="rounded-[var(--ui-radius)] border border-border/70 bg-card">
-                          <Table className="w-full min-w-[1040px] table-fixed" ariaLabel={`${item.model_name} 各渠道标准价对照明细`}>
+                          <Table className="w-full min-w-[840px] table-fixed" ariaLabel={`${item.model_name} 各渠道标准价对照明细`}>
                             <colgroup>
                               <col className="w-[15%]" />
                               <col className="w-[16%]" />
-                              <col className="w-[23%]" />
+                              <col className="w-[22%]" />
                               <col className="w-[12%]" />
-                              <col className="w-[15%]" />
+                              <col className="w-[16%]" />
                               <col className="w-[19%]" />
                             </colgroup>
                             <TableHeader className="bg-muted/35">
@@ -658,11 +704,11 @@ export function AggregatedModelsTable({
                                     </TableCell>
 
                                     <TableCell className="whitespace-normal align-middle">
-                                      <OfferLinkageBadge offer={offer} />
+                                      <OfferLinkageBadge offer={offer} isMainInstance={isMainInstance} />
                                     </TableCell>
 
                                     <TableCell className="text-right align-middle">
-                                      <OfferQuickActions offer={offer} onOpenCalculator={onOpenCalculator} />
+                                      <OfferQuickActions offer={offer} onOpenCalculator={onOpenCalculator} sub2Enabled={sub2Enabled} />
                                     </TableCell>
                                   </TableRow>
                                 )
@@ -680,27 +726,33 @@ export function AggregatedModelsTable({
         </TableBody>
       </Table>
     </div>
+    </TooltipProvider>
   )
 }
 
 export function DetailOffersTable({
   items,
   onOpenCalculator,
+  isMainInstance = true,
+  sub2Enabled = true,
 }: {
   items: EnrichedUpstreamModelOffer[]
   onOpenCalculator?: (offer: EnrichedUpstreamModelOffer) => void
+  isMainInstance?: boolean
+  sub2Enabled?: boolean
 }) {
   return (
-    <div className="rounded-[var(--ui-radius)] border border-border/70">
-      <Table className="w-full min-w-[1220px] table-fixed" ariaLabel="上游模型全量明细表">
+    <TooltipProvider delayDuration={180}>
+      <div className="rounded-[var(--ui-radius)] border border-border/70">
+      <Table className="w-full min-w-[920px] table-fixed" ariaLabel="上游模型全量明细表">
         <colgroup>
-          <col className="w-[11%]" />
-          <col className="w-[13%]" />
+          <col className="w-[12%]" />
+          <col className="w-[12%]" />
           <col className="w-[19%]" />
           <col className="w-[21%]" />
           <col className="w-[9%]" />
-          <col className="w-[11%]" />
-          <col className="w-[16%]" />
+          <col className="w-[12%]" />
+          <col className="w-[15%]" />
         </colgroup>
         <TableHeader className="bg-muted/35">
           <TableRow>
@@ -775,10 +827,10 @@ export function DetailOffersTable({
                   <GroupRatioBlock offer={row} />
                 </TableCell>
                 <TableCell className="whitespace-normal align-middle">
-                  <OfferLinkageBadge offer={row} />
+                  <OfferLinkageBadge offer={row} isMainInstance={isMainInstance} />
                 </TableCell>
                 <TableCell className="text-right align-middle">
-                  <OfferQuickActions offer={row} onOpenCalculator={onOpenCalculator} />
+                  <OfferQuickActions offer={row} onOpenCalculator={onOpenCalculator} sub2Enabled={sub2Enabled} />
                 </TableCell>
               </TableRow>
             )
@@ -786,6 +838,7 @@ export function DetailOffersTable({
         </TableBody>
       </Table>
     </div>
+    </TooltipProvider>
   )
 }
 
@@ -798,7 +851,7 @@ export function RecentChangesTable({
 }) {
   return (
     <div className="rounded-[var(--ui-radius)] border border-border/70">
-      <Table className="w-full min-w-[1020px] table-fixed" ariaLabel="上游模型近期异动表">
+      <Table className="w-full min-w-[860px] table-fixed" ariaLabel="上游模型近期异动表">
         <colgroup>
           <col className="w-[12%]" />
           <col className="w-[22%]" />

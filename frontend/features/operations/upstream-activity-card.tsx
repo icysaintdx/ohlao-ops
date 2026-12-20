@@ -46,8 +46,9 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { apiFetch } from "@/lib/api"
-import { channelTypeLabel, money, relativeTime } from "@/lib/format"
+import { formatChannelDisplayName, money, relativeTime } from "@/lib/format"
 import { useMonitorLogs, useOHLaoRuntimeSnapshot } from "@/lib/queries"
+import { toastWithUndo } from "@/lib/undo-stack"
 import { cn, safeExternalURL, safeStorageGet, safeStorageSet } from "@/lib/utils"
 import type {
   Channel,
@@ -105,6 +106,18 @@ function parseStoredStringArray(raw: string | null): string[] {
   return parsed.filter((item): item is string => typeof item === "string")
 }
 
+function stripMarkdownPreview(raw?: string | null): string {
+  if (!raw) return ""
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
+    .replace(/^[ \t]*>[ \t]?/gm, "")
+    .replace(/^[ \t]*[-*+][ \t]+/gm, "· ")
+    .replace(/[*_`~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
 export function UpstreamActivityCard({
   announcements,
   changes,
@@ -153,18 +166,33 @@ export function UpstreamActivityCard({
 
   function dismissAnnouncement(item: UpstreamAnnouncement) {
     const id = announcementReadID(item)
+    const prevRead = readAnnouncements
+    const prevDismissed = dismissedAnnouncements
     if (!readAnnouncements.includes(id)) saveRead([...readAnnouncements, id])
     if (!dismissedAnnouncements.includes(id)) saveDismissed([...dismissedAnnouncements, id])
+    toastWithUndo(`已隐藏公告「${item.title || "上游公告"}」`, {
+      undo: () => {
+        saveRead(prevRead)
+        saveDismissed(prevDismissed)
+        toast.success("已恢复显示该公告")
+      },
+    })
   }
 
   function dismissAllRead() {
+    const prevDismissed = dismissedAnnouncements
     const readSet = new Set(readAnnouncements)
     const next = Array.from(new Set([
       ...dismissedAnnouncements,
       ...announcements.filter((item) => readSet.has(announcementReadID(item))).map(announcementReadID),
     ]))
     saveDismissed(next)
-    toast.success("已读公告已关闭")
+    toastWithUndo("已读公告已关闭", {
+      undo: () => {
+        saveDismissed(prevDismissed)
+        toast.success("已恢复已读公告显示")
+      },
+    })
   }
 
   function markAllRead() {
@@ -176,7 +204,7 @@ export function UpstreamActivityCard({
   function sourceLabel(channelID: number, sourceKey?: string) {
     const channel = channelByID.get(channelID)
     if (!channel) return sourceKey || `渠道 #${channelID}`
-    return `${channel.name} · ${channelTypeLabel(channel.type)}`
+    return formatChannelDisplayName(channel.name, channel.type)
   }
 
   function openAnnouncement(item: UpstreamAnnouncement) {
@@ -220,7 +248,9 @@ export function UpstreamActivityCard({
           </div>
         </div>
         <button type="button" className="block w-full text-left" onClick={() => openAnnouncement(item)}>
-          <p className={cn("mt-1 text-xs leading-5 text-muted-foreground", compact ? "line-clamp-1" : "line-clamp-3")}>{item.content}</p>
+          <p className={cn("mt-1 text-xs leading-5 text-muted-foreground", compact ? "line-clamp-1" : "line-clamp-3")}>
+            {stripMarkdownPreview(item.content)}
+          </p>
           <p className="mt-1 text-[0.75rem] text-muted-foreground">{relativeTime(item.published_at || item.first_seen_at)}</p>
         </button>
       </div>

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
 import { formatShanghaiTime, safeRound4, shanghaiDate, shanghaiMonth, todayShanghaiDate } from '@/lib/date'
+import { channelNameContainsType, formatChannelDisplayName, money } from '@/lib/format'
 import { localDateTimeToISO, optionalFloat, optionalInt, splitLines, toDateTimeLocal } from '@/lib/form-parsers'
 import { OpsWorkspaceProvider, useOpsWorkspace } from '@/lib/ops-workspace-context'
 import {
@@ -97,6 +98,26 @@ describe('form-parsers & date helpers', () => {
     expect(safeRound4(1.234567)).toBe(1.2346)
     expect(safeRound4(null)).toBe(0)
     expect(safeRound4(Number.NaN)).toBe(0)
+  })
+
+  it('clamps money() floating-point tails to 2 decimals by default and 4 in precise mode while preserving micro amounts', () => {
+    expect(money(56.321468376)).toBe('$56.32')
+    expect(money(4989.272885787)).toBe('$4,989.27')
+    expect(money(0.0025)).toBe('$0.0025')
+    expect(money(4963.60569734, { precise: true })).toBe('$4,963.6057')
+    expect(money(300, { precise: true })).toBe('$300.0000')
+    expect(money(0.000123, { precise: true })).toBe('$0.000123')
+    expect(money(null)).toBe('—')
+  })
+
+  it('avoids repeating channel type suffix when channel name already includes the platform token', () => {
+    expect(channelNameContainsType('哈吉米 Sub2API', 'sub2api')).toBe(true)
+    expect(channelNameContainsType('官方 New-API', 'newapi')).toBe(true)
+    expect(channelNameContainsType('SIX', 'sub2api')).toBe(false)
+    expect(formatChannelDisplayName('哈吉米 Sub2API', 'sub2api')).toBe('哈吉米 Sub2API')
+    expect(formatChannelDisplayName('麻豆 Sub2API', 'sub2api')).toBe('麻豆 Sub2API')
+    expect(formatChannelDisplayName('SIX', 'sub2api')).toBe('SIX · Sub2API')
+    expect(formatChannelDisplayName(undefined, 'sub2api', '渠道 #7')).toBe('渠道 #7 · Sub2API')
   })
 })
 

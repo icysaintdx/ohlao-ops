@@ -17,7 +17,7 @@ import { Label } from "@/components/ui/label"
 import { Progress } from "@/components/ui/progress"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { apiFetch } from "@/lib/api"
-import { channelTypeLabel, dateTime, decimal } from "@/lib/format"
+import { dateTime, decimal, formatChannelDisplayName } from "@/lib/format"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { cn, safeExternalFormAction, safeExternalURL } from "@/lib/utils"
 import type {
@@ -395,7 +395,7 @@ export function ChannelRechargeDialog({
           is_mobile: info?.alipay_force_qrcode && selectedMethod.type === "alipay" ? false : isMobile,
         }),
       })
-      if (result.mode === "redirect" && result.pay_url) {
+      if ((result.mode === "redirect" || result.mode === "url") && result.pay_url) {
         const safePayURL = safeExternalURL(result.pay_url)
         if (!safePayURL) {
           throw new Error("上游返回的支付跳转链接不安全")
@@ -437,7 +437,7 @@ export function ChannelRechargeDialog({
           is_mobile: isMobile,
         }),
       })
-      if (result.mode === "redirect" && result.pay_url) {
+      if ((result.mode === "redirect" || result.mode === "url") && result.pay_url) {
         const safePayURL = safeExternalURL(result.pay_url)
         if (!safePayURL) {
           throw new Error("上游返回的支付跳转链接不安全")
@@ -813,7 +813,7 @@ export function ChannelRechargeDialog({
   }
 
   const description = channel
-    ? `${channel.name} · ${channelTypeLabel(channel.type)}`
+    ? formatChannelDisplayName(channel.name, channel.type)
     : "选择充值方式后发起支付。"
 
   return (

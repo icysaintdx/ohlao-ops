@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -41,6 +41,7 @@ import type {
 } from "@/lib/api-types"
 import { money, relativeTime } from "@/lib/format"
 import { usePageCommands, type PageContextCommand } from "@/lib/page-context-actions"
+import { useManualRefreshTick } from "@/lib/refresh-context"
 import { cn } from "@/lib/utils"
 
 export type KeyHubFilter = "all" | "linked" | "invalid" | "arbitrage" | "inverted" | "unlinked" | "standby"
@@ -112,7 +113,7 @@ export function KeyHubPanel({
   newAPI?: boolean
   onSupply?: () => void
   initialSearch?: string
-  onOpenChannel: (channelID: number) => void
+  onOpenChannel: (channelID: number, keyQuery?: string) => void
 }) {
   const [data, setData] = useState<OHLaoKeyHubOverview | null>(null)
   const [loading, setLoading] = useState(true)
@@ -152,9 +153,18 @@ export function KeyHubPanel({
     }
   }, [])
 
+  const manualRefreshTick = useManualRefreshTick()
+  const lastManualTickRef = useRef(manualRefreshTick)
+
   useEffect(() => {
     void loadHub()
   }, [loadHub])
+
+  useEffect(() => {
+    if (manualRefreshTick === lastManualTickRef.current) return
+    lastManualTickRef.current = manualRefreshTick
+    void loadHub()
+  }, [manualRefreshTick, loadHub])
 
   const handleSyncHub = useCallback(async () => {
     setSyncingHub(true)
@@ -560,12 +570,12 @@ export function KeyHubPanel({
             />
           ) : (
             <div className="rounded-[var(--ui-radius)] border border-border/70">
-              <Table className="w-full min-w-[1100px] table-fixed" ariaLabel="全网上游密钥统一资产池列表">
+              <Table className="w-full min-w-[900px] table-fixed" ariaLabel="全网上游密钥统一资产池列表">
                 <colgroup>
                   <col className="w-[14%]" />
-                  <col className="w-[24%]" />
-                  <col className="w-[14%]" />
-                  <col className="w-[11%]" />
+                  <col className="w-[22%]" />
+                  <col className="w-[15%]" />
+                  <col className="w-[12%]" />
                   <col className="w-[10%]" />
                   <col className="w-[11%]" />
                   <col className="w-[16%]" />
@@ -608,17 +618,26 @@ export function KeyHubPanel({
                           </div>
                         </TableCell>
                         <TableCell className="whitespace-normal align-middle">
-                          <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1">
                             {item.inferred_platform ? (
-                              <Badge variant="outline" className="rounded-[var(--ui-radius)] px-2 py-0.5 text-xs font-normal">
+                              <Badge variant="outline" className="max-w-full truncate rounded-[var(--ui-radius)] px-1.5 py-0 text-[0.7rem] font-normal">
                                 {item.inferred_platform}
                               </Badge>
                             ) : null}
-                            {(item.capability_tags ?? []).slice(0, 3).map((tag) => (
-                              <Badge key={tag} variant="secondary" className="rounded-[var(--ui-radius)] px-2 py-0.5 text-xs font-normal">
+                            {(item.capability_tags ?? []).slice(0, 2).map((tag) => (
+                              <Badge key={tag} variant="secondary" className="max-w-full truncate rounded-[var(--ui-radius)] px-1.5 py-0 text-[0.7rem] font-normal">
                                 {tag}
                               </Badge>
                             ))}
+                            {(item.capability_tags?.length ?? 0) > 2 ? (
+                              <Badge
+                                variant="outline"
+                                className="rounded-[var(--ui-radius)] px-1.5 py-0 text-[0.68rem] font-normal text-muted-foreground"
+                                title={`全部能力标签：${(item.capability_tags ?? []).join("、")}`}
+                              >
+                                +{(item.capability_tags?.length ?? 0) - 2}
+                              </Badge>
+                            ) : null}
                           </div>
                         </TableCell>
                         <TableCell className="text-right align-middle tabular-nums">
@@ -673,7 +692,7 @@ export function KeyHubPanel({
                               size="sm"
                               variant="ghost"
                               className="h-8 gap-1 rounded-[var(--ui-radius)] px-2 text-xs"
-                              onClick={() => onOpenChannel(item.channel_id)}
+                              onClick={() => onOpenChannel(item.channel_id, item.key_name || undefined)}
                             >
                               管理
                               <ArrowUpRight className="size-3.5" />

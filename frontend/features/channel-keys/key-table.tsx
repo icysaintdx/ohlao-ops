@@ -36,7 +36,7 @@ import type {
   ChannelKeyWorkspaceItem,
   ChannelKeyWorkspaceResponse,
 } from "@/lib/api-types"
-import { formatRatio } from "@/lib/format"
+import { channelTypeLabel, formatRatio, money } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { AccountGroupsPopover } from "@/features/channel-keys/account-groups-popover"
 import {
@@ -155,10 +155,19 @@ export function ChannelKeysTableCard({
             value={search}
             onChange={onSearchChange}
             placeholder="搜索密钥、分组或我方账号…"
-            className="w-64 sm:w-72"
+            className="w-56 sm:w-64"
           />
           {workspace ? (
             <span className="text-xs text-muted-foreground tabular-nums">共 {filteredItems.length} 条</span>
+          ) : null}
+          {channel ? (
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {channelTypeLabel(channel.type)}
+              {channel.last_balance != null ? ` · 余额 ${money(channel.last_balance)}` : ""}
+              {workspace
+                ? ` · 已接入 ${workspace.summary.synced_keys}/${workspace.summary.total_keys} · ${workspace.summary.upstream_group_count} 分组`
+                : ""}
+            </span>
           ) : null}
         </div>
         <Segmented
@@ -328,12 +337,12 @@ export function ChannelKeysTableCard({
           />
         ) : (
           <div>
-            <Table className="w-full min-w-[1100px] table-fixed" ariaLabel="渠道上游密钥与本站绑定列表">
+            <Table className="w-full min-w-[920px] table-fixed" ariaLabel="渠道上游密钥与本站绑定列表">
               <colgroup>
                 <col className="w-[4%]" />
+                <col className="w-[15%]" />
                 <col className="w-[14%]" />
-                <col className="w-[14%]" />
-                <col className="w-[18%]" />
+                <col className="w-[17%]" />
                 <col className="w-[9%]" />
                 <col className="w-[13%]" />
                 <col className="w-[11%]" />

@@ -50,6 +50,7 @@ import {
 import { apiFetch } from "@/lib/api"
 import { channelTypeLabel, money, relativeTime } from "@/lib/format"
 import { useMonitorLogs, useOHLaoRuntimeSnapshot } from "@/lib/queries"
+import { toastWithUndo } from "@/lib/undo-stack"
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils"
 import type {
   Channel,
@@ -203,13 +204,45 @@ export function GroupRateMonitorPanel({
   const [selectedGroupKeyState, setSelectedGroupKeyState] = useState<string | null>(null)
   const [showRateErrors, setShowRateErrors] = useState(false)
   const [busyAccount, setBusyAccount] = useState<number | null>(null)
+  const [optimisticSchedulable, setOptimisticSchedulable] = useState<Record<number, boolean>>({})
   const [gridColumns, setGridColumns] = useState<RateGridColumnCount>("4")
   const [groupRateDrafts, setGroupRateDrafts] = useState<Record<string, string>>({})
   const [savingGroupRate, setSavingGroupRate] = useState<string | null>(null)
   const { confirm, dialog: confirmDialog } = useConfirm()
+
+  const effectiveEntries = useMemo(
+    () =>
+      Object.keys(optimisticSchedulable).length === 0
+        ? entries
+        : entries.map((entry) =>
+            optimisticSchedulable[entry.account_id] !== undefined
+              ? { ...entry, schedulable: optimisticSchedulable[entry.account_id] }
+              : entry,
+          ),
+    [entries, optimisticSchedulable],
+  )
+
+  useEffect(() => {
+    setOptimisticSchedulable((prev) => {
+      const ids = Object.keys(prev)
+      if (ids.length === 0) return prev
+      let changed = false
+      const next = { ...prev }
+      for (const rawID of ids) {
+        const accountID = Number(rawID)
+        const serverItem = entries.find((item) => item.account_id === accountID)
+        if (!serverItem || serverItem.schedulable === prev[accountID]) {
+          delete next[accountID]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [entries])
+
   const groups = useMemo(
-    () => buildGroupRateMonitor(entries),
-    [entries],
+    () => buildGroupRateMonitor(effectiveEntries),
+    [effectiveEntries],
   )
   const selectedGroup = useMemo(
     () => (selectedGroupKeyState ? groups.find((g) => groupRateCardKey(g) === selectedGroupKeyState) ?? null : null),
@@ -222,7 +255,7 @@ export function GroupRateMonitorPanel({
   const inactiveInverted = groups.reduce((sum, group) => sum + group.inactive_inverted_count, 0)
   const exemptInverted = groups.reduce((sum, group) => sum + group.exempt_inverted_count, 0)
   const unmatched = groups.reduce((sum, group) => sum + group.unmatched_count, 0)
-  const coveredChannels = new Set(entries.map((entry) => entry.channel_id)).size
+  const coveredChannels = new Set(effectiveEntries.map((entry) => entry.channel_id)).size
   const refreshControl = usePanelAutoRefresh(onRefresh, "0")
 
   useEffect(() => {
@@ -254,6 +287,7 @@ export function GroupRateMonitorPanel({
 
   async function toggleAccount(entry: OHLaoRateMonitorEntry, next: boolean, skipUndoToast = false) {
     setBusyAccount(entry.account_id)
+    setOptimisticSchedulable((prev) => ({ ...prev, [entry.account_id]: next }))
     try {
       await apiFetch(`/ohlao/scheduler/accounts/${entry.account_id}/${next ? "resume" : "pause"}`, {
         method: "POST",
@@ -266,18 +300,18 @@ export function GroupRateMonitorPanel({
       if (skipUndoToast) {
         toast.success(`已撤销，${entry.account_name} 已${next ? "恢复" : "暂停"}调度`)
       } else {
-        toast.success(`${entry.account_name} 已${next ? "恢复" : "暂停"}调度`, {
+        toastWithUndo(`${entry.account_name} 已${next ? "恢复" : "暂停"}调度`, {
           duration: 5200,
-          action: {
-            label: "撤销",
-            onClick: () => {
-              void toggleAccount(entry, !next, true)
-            },
-          },
+          undo: () => toggleAccount(entry, !next, true),
         })
       }
       onRefresh()
     } catch (err) {
+      setOptimisticSchedulable((prev) => {
+        const copy = { ...prev }
+        delete copy[entry.account_id]
+        return copy
+      })
       toast.error(err instanceof Error ? err.message : "操作失败")
     } finally {
       setBusyAccount(null)
@@ -662,7 +696,7 @@ export const RateGroupTile = memo(function RateGroupTile({
       type="button"
       onClick={() => onSelect(group)}
       className={cn(
-        "group flex h-full min-h-[112px] w-full flex-col justify-between rounded-[var(--ui-panel-radius)] border bg-card/95 p-3.5 text-left transition-all duration-150 hover:-translate-y-0.5 hover:border-brand/45 hover:shadow-sm",
+        "group flex h-full min-h-[112px] w-full flex-col justify-between rounded-[var(--ui-panel-radius)] border bg-card/95 p-3.5 text-left transition-[color,background-color,border-color,transform,box-shadow] duration-150 hover:-translate-y-0.5 hover:border-brand/45 hover:shadow-sm",
         hasDanger
           ? "border-danger/45 bg-danger/[0.03] hover:border-danger/70 ops-card-breathe-danger"
           : hasWarning
