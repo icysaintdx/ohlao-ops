@@ -39,6 +39,10 @@ import {
 import { EmptyState, ErrorAlert, PageLoading } from "@/components/ui/state-feedback"
 import { VideoTokenCalculatorDialog } from "@/components/model-plaza/video-token-calculator-dialog"
 import {
+  MediaPricingCalculatorDialog,
+  type MediaPricingSource,
+} from "@/components/model-plaza/media-pricing-calculator-dialog"
+import {
   AggregatedModelsTable,
   DetailOffersTable,
   RecentChangesTable,
@@ -80,7 +84,7 @@ function readInitialPlazaParam(name: string): string {
 const VALID_VIEW_MODES = new Set<ModelPlazaViewMode>(["aggregated", "detail", "changes"])
 const DETAIL_VALID_SORTS = new Set(["channels_desc", "mismatch_first", "ratio_asc", "changed_first"])
 
-function calculatorSourceOf(offer: EnrichedUpstreamModelOffer): VideoPricingSource {
+function calculatorSourceOf(offer: EnrichedUpstreamModelOffer): MediaPricingSource {
   return {
     id: offer.ID,
     channelId: offer.ChannelID,
@@ -91,6 +95,7 @@ function calculatorSourceOf(offer: EnrichedUpstreamModelOffer): VideoPricingSour
     modelRatio: offer.ModelRatio,
     pricingJson: offer.PricingJSON,
     rawJson: offer.RawJSON,
+    category: offer.Category,
   }
 }
 
@@ -531,7 +536,7 @@ export function ModelPlazaPage() {
               onClick={() => openCalculator()}
             >
               <Calculator className="size-3.5" />
-              Token 转秒价
+              媒体计价
             </Button>
             <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs">
               <RouterSafeLink to="/channels/key-hub">
@@ -1112,7 +1117,7 @@ export function ModelPlazaPage() {
           )}
         </CardContent>
       </Card>
-      <VideoTokenCalculatorDialog
+<MediaPricingCalculatorDialog
         open={calculatorOpen}
         onOpenChange={setCalculatorOpen}
         source={calculatorSource}
