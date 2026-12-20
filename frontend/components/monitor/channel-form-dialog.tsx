@@ -91,6 +91,19 @@ interface FormState {
   weixiang_api_key: string
   // Ollama Cloud：官方 API Key（Bearer），仅采集 /api/balance
   ollama_api_key: string
+  // 通用标准协议（api_compat）：OpenAI / Anthropic / Gemini 模型目录 + 可选自定义 JSON 余额接口
+  api_compat_api_key: string
+  api_compat_protocol: "auto" | "openai" | "anthropic" | "gemini"
+  api_compat_models_path: string
+  api_compat_balance_path: string
+  api_compat_balance_method: "GET" | "POST"
+  api_compat_balance_json_path: string
+  api_compat_balance_auth_header: string
+  api_compat_balance_cookie: string
+  api_compat_balance_body: string
+  // 灵客 AI（LingkeAI 及白标站）：sk-... 普通密钥 + 选填 sk-mgmt-... 管理密钥
+  lingke_api_key: string
+  lingke_mgmt_key: string
 
   balance_threshold: string
   recharge_multiplier: string
@@ -144,6 +157,17 @@ function initialState(c?: Channel | null): FormState {
     sub2api_refresh_token: "",
     weixiang_api_key: "",
     ollama_api_key: "",
+    api_compat_api_key: "",
+    api_compat_protocol: "auto",
+    api_compat_models_path: "",
+    api_compat_balance_path: "",
+    api_compat_balance_method: "GET",
+    api_compat_balance_json_path: "",
+    api_compat_balance_auth_header: "",
+    api_compat_balance_cookie: "",
+    api_compat_balance_body: "",
+    lingke_api_key: "",
+    lingke_mgmt_key: "",
     balance_threshold: c?.balance_threshold != null ? String(c.balance_threshold) : "0",
     recharge_multiplier: c?.recharge_multiplier != null ? String(c.recharge_multiplier) : "",
     recharge_multiplier_mode: rechargeMultiplierMode,
@@ -166,7 +190,7 @@ import { normalizeSecretInput } from "@/lib/form-parsers"
  * 字段命名与 channel/service.go 里的 NewAPITokenCredential / Sub2APITokenCredential 对齐。
  */
 function buildTokenCredential(form: FormState): string {
-  if ((form.type === "weixiang" || form.type === "kunzai")) {
+  if (form.type === "weixiang") {
     return JSON.stringify({
       api_key: normalizeSecretInput(form.weixiang_api_key),
     })
@@ -174,6 +198,36 @@ function buildTokenCredential(form: FormState): string {
   if (form.type === "ollama") {
     return JSON.stringify({
       api_key: normalizeSecretInput(form.ollama_api_key),
+    })
+  }
+  if (form.type === "lingke") {
+    const mgmtKey = normalizeSecretInput(form.lingke_mgmt_key)
+    return JSON.stringify({
+      api_key: normalizeSecretInput(form.lingke_api_key),
+      ...(mgmtKey ? { management_key: mgmtKey } : {}),
+    })
+  }
+  if (form.type === "api_compat") {
+    const modelsPath = form.api_compat_models_path.trim()
+    const balancePath = form.api_compat_balance_path.trim()
+    const balanceJsonPath = form.api_compat_balance_json_path.trim()
+    const balanceAuthHeader = form.api_compat_balance_auth_header.trim()
+    const balanceCookie = form.api_compat_balance_cookie.replace(/[\u200B-\u200D\uFEFF]/g, "").trim()
+    const balanceBody = form.api_compat_balance_body.trim()
+    return JSON.stringify({
+      api_key: normalizeSecretInput(form.api_compat_api_key),
+      protocol: form.api_compat_protocol || "auto",
+      ...(modelsPath ? { models_path: modelsPath } : {}),
+      ...(balancePath
+        ? {
+            balance_path: balancePath,
+            balance_method: form.api_compat_balance_method || "GET",
+            balance_json_path: balanceJsonPath,
+            ...(balanceAuthHeader ? { balance_auth_header: balanceAuthHeader } : {}),
+            ...(balanceCookie ? { balance_cookie: balanceCookie } : {}),
+            ...(form.api_compat_balance_method === "POST" && balanceBody ? { balance_body: balanceBody } : {}),
+          }
+        : {}),
     })
   }
   if (form.type === "newapi") {
@@ -257,7 +311,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
   const isEdit = !!channel
   const isTokenMode = form.credential_mode === "token"
   const isTokenOnlyType =
-    form.type === "weixiang" || form.type === "ollama" || form.type === "kunzai"
+    form.type === "weixiang" || form.type === "ollama" || form.type === "api_compat" || form.type === "lingke"
   const directKey = isTokenOnlyType || (isTokenMode &&
     (form.type === "newapi" ? form.newapi_token_kind : form.sub2api_token_kind) === "api_key")
   const supportsSubscription = form.type === "sub2api"
@@ -291,11 +345,11 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
 
     let tokenCredential = ""
     if (isTokenMode) {
-      if ((form.type === "weixiang" || form.type === "kunzai")) {
+      if (form.type === "weixiang") {
         const apiKey = form.weixiang_api_key.trim()
         const shouldSendCredential = !isEdit || modeChanged || typeChanged || !!apiKey
         if (!apiKey && shouldSendCredential) {
-          throw new Error(form.type === "kunzai" ? "请填写昆仔 API Key" : "微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
+          throw new Error("微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
         }
         if (shouldSendCredential) tokenCredential = buildTokenCredential(form)
       } else if (form.type === "ollama") {
@@ -303,6 +357,32 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
         const shouldSendCredential = !isEdit || modeChanged || typeChanged || !!apiKey
         if (!apiKey && shouldSendCredential) {
           throw new Error("Ollama Cloud 免登录模式必须填写官方 API Key")
+        }
+        if (shouldSendCredential) tokenCredential = buildTokenCredential(form)
+      } else if (form.type === "lingke") {
+        const apiKey = form.lingke_api_key.trim()
+        const mgmtKey = form.lingke_mgmt_key.trim()
+        const shouldSendCredential = !isEdit || modeChanged || typeChanged || !!apiKey || !!mgmtKey
+        if (!apiKey && shouldSendCredential) {
+          throw new Error("灵客 AI 免登录模式必须填写 API Key（sk-...）；修改管理密钥时也需同时填写 API Key")
+        }
+        if (shouldSendCredential) tokenCredential = buildTokenCredential(form)
+      } else if (form.type === "api_compat") {
+        const apiKey = form.api_compat_api_key.trim()
+        const hasCustomFields = Boolean(
+          form.api_compat_models_path.trim() ||
+          form.api_compat_balance_path.trim() ||
+          form.api_compat_balance_json_path.trim() ||
+          form.api_compat_balance_auth_header.trim() ||
+          form.api_compat_balance_cookie.trim() ||
+          form.api_compat_protocol !== "auto",
+        )
+        const shouldSendCredential = !isEdit || modeChanged || typeChanged || !!apiKey || hasCustomFields
+        if (!apiKey && shouldSendCredential) {
+          throw new Error("通用协议模式必须填写 API Key（编辑时修改协议或自定义余额配置需同时重新填写 API Key）")
+        }
+        if (form.api_compat_balance_path.trim() && !form.api_compat_balance_json_path.trim()) {
+          throw new Error("填写自定义余额接口时，必须指定余额 JSON 字段路径（例如 data.balance）")
         }
         if (shouldSendCredential) tokenCredential = buildTokenCredential(form)
       } else if (form.type === "newapi") {
@@ -504,16 +584,40 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
       let tokenCredential = ""
       const externalRechargeURL = validateExternalRechargeURLInput(form.external_recharge_url)
       if (isTokenMode) {
-        if ((form.type === "weixiang" || form.type === "kunzai")) {
+        if (form.type === "weixiang") {
           const apiKey = form.weixiang_api_key.trim()
           if (!isEdit || modeChanged || typeChanged || apiKey) {
-            if (!apiKey) throw new Error(form.type === "kunzai" ? "请填写昆仔 API Key" : "微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
+            if (!apiKey) throw new Error("微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
             tokenCredential = buildTokenCredential(form)
           }
         } else if (form.type === "ollama") {
           const apiKey = form.ollama_api_key.trim()
           if (!isEdit || modeChanged || typeChanged || apiKey) {
             if (!apiKey) throw new Error("Ollama Cloud 免登录模式必须填写官方 API Key")
+            tokenCredential = buildTokenCredential(form)
+          }
+        } else if (form.type === "lingke") {
+          const apiKey = form.lingke_api_key.trim()
+          const mgmtKey = form.lingke_mgmt_key.trim()
+          if (!isEdit || modeChanged || typeChanged || apiKey || mgmtKey) {
+            if (!apiKey) throw new Error("灵客 AI 免登录模式必须填写 API Key（sk-...）；修改管理密钥时也需同时填写 API Key")
+            tokenCredential = buildTokenCredential(form)
+          }
+        } else if (form.type === "api_compat") {
+          const apiKey = form.api_compat_api_key.trim()
+          const hasCustomFields = Boolean(
+            form.api_compat_models_path.trim() ||
+            form.api_compat_balance_path.trim() ||
+            form.api_compat_balance_json_path.trim() ||
+            form.api_compat_balance_auth_header.trim() ||
+            form.api_compat_balance_cookie.trim() ||
+            form.api_compat_protocol !== "auto",
+          )
+          if (!isEdit || modeChanged || typeChanged || apiKey || hasCustomFields) {
+            if (!apiKey) throw new Error("通用协议模式必须填写 API Key（编辑时修改协议或自定义余额配置需同时重新填写 API Key）")
+            if (form.api_compat_balance_path.trim() && !form.api_compat_balance_json_path.trim()) {
+              throw new Error("填写自定义余额接口时，必须指定余额 JSON 字段路径（例如 data.balance）")
+            }
             tokenCredential = buildTokenCredential(form)
           }
         } else if (form.type === "newapi") {
@@ -750,20 +854,17 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                     setForm({
                       ...form,
                       type: v as ChannelType,
-// 微象、昆仔与 Ollama Cloud 仅支持 API Key 免登录模式
-                      site_url:
-                        v === "kunzai"
-                          ? "https://api.lk888.ai"
-                          : v === "ollama" && !form.site_url.trim()
-                            ? "https://ollama.com"
-                            : form.type === "kunzai"
-                              ? ""
-                              : form.site_url,
-                      weixiang_api_key: "",
+                      // 微象、Ollama Cloud、灵客 AI 与通用协议仅支持 API Key 免登录模式
                       credential_mode:
-                        v === "weixiang" || v === "ollama" || v === "kunzai"
+                        v === "weixiang" || v === "ollama" || v === "api_compat" || v === "lingke"
                           ? "token"
                           : form.credential_mode,
+                      site_url:
+                        v === "ollama" && !form.site_url.trim()
+                          ? "https://ollama.com"
+                          : v === "lingke" && !form.site_url.trim()
+                            ? "https://api.lk888.ai"
+                            : form.site_url,
                       usage_stats_path:
                         v === "newapi" && !form.usage_stats_path ? "/api/log/self/stat" : form.usage_stats_path,
                     })
@@ -777,8 +878,9 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                     <SelectItem value="sub2api">Sub2API</SelectItem>
                     <SelectItem value="newapi">NewAPI</SelectItem>
                     <SelectItem value="weixiang">微象（未象AI）</SelectItem>
-<SelectItem value="kunzai">昆仔 AI（LK888）</SelectItem>
                     <SelectItem value="ollama">Ollama Cloud（官方云余额）</SelectItem>
+                    <SelectItem value="lingke">灵客 AI（LingkeAI / 白标站）</SelectItem>
+                    <SelectItem value="api_compat">通用协议（OpenAI / Anthropic / Gemini）</SelectItem>
                   </SelectContent>
                 </Select>
                 {typeChanged ? (
@@ -797,9 +899,11 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                   placeholder={
                     form.type === "ollama"
                       ? "https://ollama.com"
-                      : form.type === "newapi"
-                        ? "https://example.com/newapi-monitor"
-                        : "https://example.com"
+                      : form.type === "lingke"
+                        ? "https://api.lk888.ai"
+                        : form.type === "newapi"
+                          ? "https://example.com/newapi-monitor"
+                          : "https://example.com"
                   }
                   value={form.site_url}
                   onChange={(e) => setForm({ ...form, site_url: e.target.value })}
@@ -881,10 +985,10 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
           </div>
 
           {/* 区块二：凭据认证方式（全宽清晰分区） */}
-          <div className="space-y-3 rounded-[var(--ui-panel-radius)] border border-border/80 bg-muted/20 p-3.5">
+          <div className="space-y-3 rounded-[var(--ui-panel-radius)] border border-border/80 bg-muted/25 p-3.5">
             <div className="space-y-1.5">
               <Label>凭据类型</Label>
-              <div className="grid grid-cols-1 gap-2 rounded-lg border border-border bg-background/70 p-1 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-1 rounded-[var(--ui-radius)] border border-border/75 bg-muted/65 p-0.5 shadow-[var(--ops-shadow-track)] dark:bg-muted/35 sm:grid-cols-2">
                 <button
                   type="button"
                   disabled={submitting || isTokenOnlyType}
@@ -893,15 +997,19 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                       ? "Ollama Cloud 仅支持官方 API Key（Bearer）免登录监控"
                       : form.type === "weixiang"
                         ? "微象站点没有账号密码登录，只能用 yz_ 开放 API 密钥"
-                        : undefined
+                        : form.type === "lingke"
+                          ? "灵客 AI 仅支持 API Key（Bearer sk-...）免登录接入，无需浏览器登录"
+                          : form.type === "api_compat"
+                            ? "通用协议渠道仅支持 API Key 免登录模式（可选自定义 JSON 余额接口）"
+                            : undefined
                   }
                   onClick={() => setForm({ ...form, credential_mode: "password" })}
                   className={cn(
-                    "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                    "cursor-pointer rounded-[max(0px,calc(var(--ui-radius)-2px))] border px-3 py-1.5 text-xs font-medium transition-all",
                     !isTokenMode
-                      ? "bg-foreground text-background"
-                      : "text-muted-foreground hover:bg-muted",
-isTokenOnlyType && "cursor-not-allowed opacity-40",
+                      ? "border-border/75 bg-card font-semibold text-foreground shadow-[var(--ops-shadow-control)] dark:border-white/10 dark:bg-popover"
+                      : "border-transparent text-muted-foreground hover:text-foreground",
+                    isTokenOnlyType && "cursor-not-allowed opacity-45 hover:text-muted-foreground",
                   )}
                 >
                   账号密码
@@ -911,18 +1019,20 @@ isTokenOnlyType && "cursor-not-allowed opacity-40",
                   disabled={submitting}
                   onClick={() => setForm({ ...form, credential_mode: "token" })}
                   className={cn(
-                    "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                    "cursor-pointer rounded-[max(0px,calc(var(--ui-radius)-2px))] border px-3 py-1.5 text-xs font-medium transition-all",
                     isTokenMode
-                      ? "bg-foreground text-background"
-                      : "text-muted-foreground hover:bg-muted",
+                      ? "border-border/75 bg-card font-semibold text-foreground shadow-[var(--ops-shadow-control)] dark:border-white/10 dark:bg-popover"
+                      : "border-transparent text-muted-foreground hover:text-foreground",
                   )}
                 >
                   API Key / Token (免登录 · 推荐)
                 </button>
               </div>
               <p className="text-[0.75rem] text-muted-foreground">
-{form.type === "kunzai"
-                  ? "仅同步密钥可访问的模型清单。余额、价格和分组倍率暂不可用。"
+                {form.type === "lingke"
+                  ? "支持所有灵客 AI（LingkeAI）官方与白标代理站：用 sk-... 密钥自动获取算力余额、今日消费、模型目录与完整按次/按秒/按 token 定价；选填 sk-mgmt-... 管理密钥后支持在线管理密钥。"
+                  : form.type === "api_compat"
+                  ? "不限域名，支持 OpenAI / Anthropic / Gemini 标准协议同步模型目录；如需同时监控余额，可展开下方「自定义 JSON 余额接口」纯 HTTP 提取。"
                   : form.type === "ollama"
                     ? "Ollama Cloud 官方接口仅需 Bearer API Key，通过 GET /api/balance 监控套餐额度与充值包余额，不虚构消费记录、不把周期重置误记为充值。"
                     : form.type === "weixiang"
@@ -989,16 +1099,16 @@ isTokenOnlyType && "cursor-not-allowed opacity-40",
                   {form.type === "newapi" ? (
                     <div className="space-y-1.5">
                       <Label>免登录鉴权方式</Label>
-                      <div className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-background/70 p-1">
+                      <div className="grid grid-cols-3 gap-0.5 rounded-[var(--ui-radius)] border border-border/75 bg-muted/65 p-0.5 shadow-[var(--ops-shadow-track)] dark:bg-muted/35">
                         <button
                           type="button"
                           disabled={submitting}
                           onClick={() => setForm({ ...form, newapi_token_kind: "api_key" })}
                           className={cn(
-                            "rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+                            "cursor-pointer rounded-[max(0px,calc(var(--ui-radius)-2px))] border px-2 py-1.5 text-xs font-medium transition-all",
                             form.newapi_token_kind === "api_key"
-                              ? "bg-foreground text-background"
-                              : "text-muted-foreground hover:bg-muted",
+                              ? "border-border/75 bg-card font-semibold text-foreground shadow-[var(--ops-shadow-control)] dark:border-white/10 dark:bg-popover"
+                              : "border-transparent text-muted-foreground hover:text-foreground",
                           )}
                         >
                           API Key (sk-)
@@ -1008,10 +1118,10 @@ isTokenOnlyType && "cursor-not-allowed opacity-40",
                           disabled={submitting}
                           onClick={() => setForm({ ...form, newapi_token_kind: "access_token" })}
                           className={cn(
-                            "rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+                            "cursor-pointer rounded-[max(0px,calc(var(--ui-radius)-2px))] border px-2 py-1.5 text-xs font-medium transition-all",
                             form.newapi_token_kind === "access_token"
-                              ? "bg-foreground text-background"
-                              : "text-muted-foreground hover:bg-muted",
+                              ? "border-border/75 bg-card font-semibold text-foreground shadow-[var(--ops-shadow-control)] dark:border-white/10 dark:bg-popover"
+                              : "border-transparent text-muted-foreground hover:text-foreground",
                           )}
                         >
                           系统访问令牌
@@ -1021,29 +1131,29 @@ isTokenOnlyType && "cursor-not-allowed opacity-40",
                           disabled={submitting}
                           onClick={() => setForm({ ...form, newapi_token_kind: "cookie" })}
                           className={cn(
-                            "rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+                            "cursor-pointer rounded-[max(0px,calc(var(--ui-radius)-2px))] border px-2 py-1.5 text-xs font-medium transition-all",
                             form.newapi_token_kind === "cookie"
-                              ? "bg-foreground text-background"
-                              : "text-muted-foreground hover:bg-muted",
+                              ? "border-border/75 bg-card font-semibold text-foreground shadow-[var(--ops-shadow-control)] dark:border-white/10 dark:bg-popover"
+                              : "border-transparent text-muted-foreground hover:text-foreground",
                           )}
                         >
                           Cookie
                         </button>
                       </div>
                     </div>
-) : isTokenOnlyType ? null : (
+                  ) : isTokenOnlyType ? null : (
                     <div className="space-y-1.5">
                       <Label>免登录鉴权方式</Label>
-                      <div className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-background/70 p-1">
+                      <div className="grid grid-cols-2 gap-0.5 rounded-[var(--ui-radius)] border border-border/75 bg-muted/65 p-0.5 shadow-[var(--ops-shadow-track)] dark:bg-muted/35">
                         <button
                           type="button"
                           disabled={submitting}
                           onClick={() => setForm({ ...form, sub2api_token_kind: "api_key" })}
                           className={cn(
-                            "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                            "cursor-pointer rounded-[max(0px,calc(var(--ui-radius)-2px))] border px-2.5 py-1.5 text-xs font-medium transition-all",
                             form.sub2api_token_kind === "api_key"
-                              ? "bg-foreground text-background"
-                              : "text-muted-foreground hover:bg-muted",
+                              ? "border-border/75 bg-card font-semibold text-foreground shadow-[var(--ops-shadow-control)] dark:border-white/10 dark:bg-popover"
+                              : "border-transparent text-muted-foreground hover:text-foreground",
                           )}
                         >
                           API Key (sk- · 推荐)
@@ -1053,10 +1163,10 @@ isTokenOnlyType && "cursor-not-allowed opacity-40",
                           disabled={submitting}
                           onClick={() => setForm({ ...form, sub2api_token_kind: "access_token" })}
                           className={cn(
-                            "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                            "cursor-pointer rounded-[max(0px,calc(var(--ui-radius)-2px))] border px-2.5 py-1.5 text-xs font-medium transition-all",
                             form.sub2api_token_kind === "access_token"
-                              ? "bg-foreground text-background"
-                              : "text-muted-foreground hover:bg-muted",
+                              ? "border-border/75 bg-card font-semibold text-foreground shadow-[var(--ops-shadow-control)] dark:border-white/10 dark:bg-popover"
+                              : "border-transparent text-muted-foreground hover:text-foreground",
                           )}
                         >
                           Access Token (JWT)
@@ -1150,24 +1260,213 @@ isTokenOnlyType && "cursor-not-allowed opacity-40",
                       </div>
                     </div>
                   )
-) : form.type === "kunzai" ? (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="kunzai-api-key">昆仔 API Key</Label>
-                    <Input
-                      id="kunzai-api-key"
-                      type="password"
-                      autoComplete="off"
-                      placeholder={
-                        isEdit && !typeChanged && channel?.token_kind === "api_key"
-                          ? "已配置，留空不修改"
-                          : "请输入有模型读取权限的 API Key"
-                      }
-                      value={form.weixiang_api_key}
-                      disabled={submitting}
-                      onChange={(event) =>
-                        setForm({ ...form, weixiang_api_key: event.target.value })
-                      }
-                    />
+                ) : form.type === "lingke" ? (
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="lingke-api-key">灵客 API Key (sk-...)</Label>
+                        <span className="text-[0.75rem] text-muted-foreground">
+                          用于余额、今日消费与模型完整定价
+                        </span>
+                      </div>
+                      <Input
+                        id="lingke-api-key"
+                        type="password"
+                        autoComplete="off"
+                        placeholder={
+                          isEdit && !typeChanged && channel?.token_kind === "api_key"
+                            ? "已配置 API Key，留空保持原凭据；填写则覆盖"
+                            : "粘贴灵客普通 API Key（sk-...）"
+                        }
+                        value={form.lingke_api_key}
+                        onChange={(e) => setForm({ ...form, lingke_api_key: e.target.value })}
+                        className="font-mono text-xs"
+                        disabled={submitting}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="lingke-mgmt-key">管理密钥 (sk-mgmt-...，选填)</Label>
+                        <span className="text-[0.75rem] text-muted-foreground">
+                          仅需要在线列/增/改/删密钥时填写
+                        </span>
+                      </div>
+                      <Input
+                        id="lingke-mgmt-key"
+                        type="password"
+                        autoComplete="off"
+                        placeholder="选填 sk-mgmt-... 管理密钥（不可用于模型调用）"
+                        value={form.lingke_mgmt_key}
+                        onChange={(e) => setForm({ ...form, lingke_mgmt_key: e.target.value })}
+                        className="font-mono text-xs"
+                        disabled={submitting}
+                      />
+                    </div>
+                    <p className="text-[0.75rem] leading-5 text-muted-foreground">
+                      连接器地址填 API 域名（如 <span className="font-mono">https://api.lk888.ai</span> 或任意白标 API 域名）；若余额单位为「算力」，可在下方「充值倍率 / 换算」设置除数自动折算。
+                    </p>
+                  </div>
+                ) : form.type === "api_compat" ? (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="api-compat-protocol">模型目录协议</Label>
+                        <Select
+                          value={form.api_compat_protocol}
+                          onValueChange={(v) =>
+                            setForm({
+                              ...form,
+                              api_compat_protocol: v as FormState["api_compat_protocol"],
+                            })
+                          }
+                          disabled={submitting}
+                        >
+                          <SelectTrigger id="api-compat-protocol" className="w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="auto">自动探测（OpenAI → Anthropic → Gemini）</SelectItem>
+                            <SelectItem value="openai">OpenAI 兼容（Bearer + /v1/models）</SelectItem>
+                            <SelectItem value="anthropic">Anthropic / Claude（x-api-key + /v1/models）</SelectItem>
+                            <SelectItem value="gemini">Google Gemini（x-goog-api-key + /v1beta/models）</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="api-compat-models-path">自定义模型目录路径（选填）</Label>
+                        <Input
+                          id="api-compat-models-path"
+                          placeholder="留空默认，如 /v1/models"
+                          value={form.api_compat_models_path}
+                          onChange={(e) => setForm({ ...form, api_compat_models_path: e.target.value })}
+                          className="font-mono text-xs"
+                          disabled={submitting}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="api-compat-key">上游 API Key</Label>
+                        <span className="text-[0.75rem] text-muted-foreground">
+                          不限域名，兼容标准中转站与官方接口
+                        </span>
+                      </div>
+                      <Input
+                        id="api-compat-key"
+                        type="password"
+                        autoComplete="off"
+                        placeholder={
+                          isEdit && !typeChanged && channel?.token_kind === "api_key"
+                            ? "已配置 API Key，留空保持原凭据；修改协议或余额配置需重填"
+                            : "粘贴上游 API Key（如 sk-... / AIza...）"
+                        }
+                        value={form.api_compat_api_key}
+                        onChange={(e) => setForm({ ...form, api_compat_api_key: e.target.value })}
+                        className="font-mono text-xs"
+                        disabled={submitting}
+                      />
+                    </div>
+
+                    <details className="rounded-[var(--ui-radius)] border border-border/80 bg-card/75 p-2.5">
+                      <summary className="cursor-pointer select-none text-xs font-medium text-foreground">
+                        高级可选：自定义 JSON 余额接口（纯 HTTP，无需浏览器）
+                      </summary>
+                      <div className="mt-3 space-y-3">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div className="space-y-1.5 sm:col-span-2">
+                            <Label htmlFor="api-compat-balance-path">余额接口路径或完整 URL</Label>
+                            <Input
+                              id="api-compat-balance-path"
+                              placeholder="如 /api/v1/balance 或 https://api.example.com/wallet"
+                              value={form.api_compat_balance_path}
+                              onChange={(e) => setForm({ ...form, api_compat_balance_path: e.target.value })}
+                              className="font-mono text-xs"
+                              disabled={submitting}
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label htmlFor="api-compat-balance-method">请求方法</Label>
+                            <Select
+                              value={form.api_compat_balance_method}
+                              onValueChange={(v) =>
+                                setForm({
+                                  ...form,
+                                  api_compat_balance_method: v as "GET" | "POST",
+                                })
+                              }
+                              disabled={submitting}
+                            >
+                              <SelectTrigger id="api-compat-balance-method" className="w-full">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="GET">GET</SelectItem>
+                                <SelectItem value="POST">POST</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <Label htmlFor="api-compat-balance-json-path">余额 JSON 字段路径</Label>
+                            <Input
+                              id="api-compat-balance-json-path"
+                              placeholder="如 data.balance、$.data.余额、total_available"
+                              value={form.api_compat_balance_json_path}
+                              onChange={(e) => setForm({ ...form, api_compat_balance_json_path: e.target.value })}
+                              className="font-mono text-xs"
+                              disabled={submitting}
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label htmlFor="api-compat-balance-auth">自定义认证头（留空复用上方 Key）</Label>
+                            <Input
+                              id="api-compat-balance-auth"
+                              type="password"
+                              autoComplete="off"
+                              placeholder="如 Authorization: Bearer xxx 或 X-Token: xxx"
+                              value={form.api_compat_balance_auth_header}
+                              onChange={(e) => setForm({ ...form, api_compat_balance_auth_header: e.target.value })}
+                              className="font-mono text-xs"
+                              disabled={submitting}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <Label htmlFor="api-compat-balance-cookie">自定义 Cookie（选填）</Label>
+                          <Input
+                            id="api-compat-balance-cookie"
+                            type="password"
+                            autoComplete="off"
+                            placeholder="如 session=xxx; token=yyy（仅余额接口需要 Cookie 时填写）"
+                            value={form.api_compat_balance_cookie}
+                            onChange={(e) => setForm({ ...form, api_compat_balance_cookie: e.target.value })}
+                            className="font-mono text-xs"
+                            disabled={submitting}
+                          />
+                        </div>
+
+                        {form.api_compat_balance_method === "POST" ? (
+                          <div className="space-y-1.5">
+                            <Label htmlFor="api-compat-balance-body">POST JSON 请求体（留空发送 {"{}"}）</Label>
+                            <Input
+                              id="api-compat-balance-body"
+                              placeholder='如 {"scope":"api"}'
+                              value={form.api_compat_balance_body}
+                              onChange={(e) => setForm({ ...form, api_compat_balance_body: e.target.value })}
+                              className="font-mono text-xs"
+                              disabled={submitting}
+                            />
+                          </div>
+                        ) : null}
+                        <p className="text-[0.75rem] leading-5 text-muted-foreground">
+                          若返回值为人民币或内部额度，可在下方「充值倍率 / 换算」设置除数（如 7.2）自动折算为展示余额。
+                        </p>
+                      </div>
+                    </details>
                   </div>
                 ) : form.type === "ollama" ? (
                   <div className="space-y-1.5">

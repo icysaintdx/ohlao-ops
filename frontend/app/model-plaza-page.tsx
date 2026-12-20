@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useSearchParams } from "react-router-dom"
 import {
   Activity,
@@ -40,10 +40,13 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { EmptyState, ErrorAlert, PageLoading } from "@/components/ui/state-feedback"
-import {
-  MediaPricingCalculatorDialog,
-  type MediaPricingSource,
-} from "@/components/model-plaza/media-pricing-calculator-dialog"
+import type { MediaPricingSource } from "@/components/model-plaza/media-pricing-calculator-dialog"
+
+const MediaPricingCalculatorDialog = lazy(() =>
+  import("@/components/model-plaza/media-pricing-calculator-dialog").then((m) => ({
+    default: m.MediaPricingCalculatorDialog,
+  })),
+)
 import {
   AggregatedModelsTable,
   DetailOffersTable,
@@ -826,7 +829,7 @@ export function ModelPlazaPage() {
         onRefresh={() => void handleRefreshAll()}
         refreshing={loading}
         actions={
-<>
+          <>
             <Button
               type="button"
               variant="outline"
@@ -1491,14 +1494,18 @@ export function ModelPlazaPage() {
           )}
         </CardContent>
       </Card>
-<MediaPricingCalculatorDialog
-        open={calculatorOpen}
-        onOpenChange={setCalculatorOpen}
-        source={calculatorSource}
-        initialChannelId={channelID}
-        initialGroup={group}
-        initialKeyword={keyword}
-      />
+      {calculatorOpen ? (
+        <Suspense fallback={null}>
+          <MediaPricingCalculatorDialog
+            open={calculatorOpen}
+            onOpenChange={setCalculatorOpen}
+            source={calculatorSource}
+            initialChannelId={channelID}
+            initialGroup={group}
+            initialKeyword={keyword}
+          />
+        </Suspense>
+      ) : null}
     </div>
   )
 }

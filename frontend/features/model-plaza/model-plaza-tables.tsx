@@ -285,14 +285,13 @@ function OfferQuickActions({
   const keysTo = buildChannelKeysLink(offer.ChannelID, offer.GroupName)
   const hubTo = buildKeyHubLink(offer.ChannelName, offer.GroupName)
   const pricingTo = buildChannelPricingLink(offer.ChannelName)
-  const canConvertToSecond =
+  const canOpenCalculator =
     Boolean(onOpenCalculator) &&
-    (offer.Category === "video" || offer.Category === "image" || offer.Category === "audio") &&
-    offer.Platform !== "kunzai"
+    (offer.Category === "video" || offer.Category === "image" || offer.Category === "audio")
 
   return (
     <div className="flex flex-wrap items-center justify-end gap-1">
-{canConvertToSecond ? (
+      {canOpenCalculator ? (
         <Button
           type="button"
           variant="outline"

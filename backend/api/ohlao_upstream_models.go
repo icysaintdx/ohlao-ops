@@ -156,8 +156,6 @@ func describeCronInterval(spec string) string {
 	return spec
 }
 
-var plazaSyncLock sync.Mutex
-
 // RunOHLaoModelPlazaSync 是调度器与手动按钮共用的抓取入口。
 // 采用有界并发（避免单个慢上游阻塞整批）、默认跳过未开启监控渠道、
 // 对上游明确返回 404/not_enabled 的渠道优雅降级并记 24h 负缓存，不再触发系统失败告警。
@@ -165,10 +163,6 @@ func RunOHLaoModelPlazaSync(ctx context.Context, d *Deps, channelIDs map[uint]bo
 	if d == nil || d.Channels == nil || d.ChannelSvc == nil || d.UpstreamModels == nil {
 		return nil, errors.New("ops services are not configured")
 	}
-	if !plazaSyncLock.TryLock() {
-		return nil, errors.New("model plaza sync already running")
-	}
-	defer plazaSyncLock.Unlock()
 	if contextOwner(ctx) == "main" {
 		invalidateLocalSub2StandardPricingCache()
 	}
@@ -432,9 +426,6 @@ func buildUpstreamModelRows(channel storage.Channel, plaza *connector.ModelPlaza
 			OfficialJSON:    encodeOHLaoJSON(item.Official),
 			RawJSON:         encodeOHLaoJSON(item.Raw),
 			FetchedAt:       now,
-		}
-		if (item.Pricing != nil && row.PricingJSON == "") || (item.Official != nil && row.OfficialJSON == "") || (item.Raw != nil && row.RawJSON == "") {
-			return nil
 		}
 		storage.NormalizeUpstreamModelRow(&row)
 		rows = append(rows, row)

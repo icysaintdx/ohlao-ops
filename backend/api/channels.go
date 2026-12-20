@@ -1163,19 +1163,25 @@ func (o channelScopedObserver) Emit(ev progress.Event) {
 //	  data: {"stage":"login","message":"登录上游…","time":"..."}
 //
 // 前端用 fetch + ReadableStream 读取，按 "\n\n" 切片解析。
-func syncKunzaiDirectory(ctx context.Context, d *Deps, ch *storage.Channel) bool {
-	progress.Start(ctx, progress.StageSession, "校验昆仔 API Key 并同步模型目录…")
-	result, err := RunOHLaoModelPlazaSync(ctx, d, map[uint]bool{ch.ID: true})
-	if err != nil || result.OK != 1 || result.Saved == 0 {
-		message := "昆仔模型同步失败，请检查 API Key、模型读取权限和站点地址"
-		if err != nil {
-			message += "：" + err.Error()
-		}
-		progress.Fail(ctx, progress.StageError, message)
-		return false
+func syncAPICompatChannel(ctx context.Context, d *Deps, ch *storage.Channel) error {
+	balErr := d.Monitor.RefreshBalance(ctx, ch)
+	progress.Start(ctx, progress.StageRates, "同步通用协议模型目录…")
+	res, plazaErr := RunOHLaoModelPlazaSync(ctx, d, map[uint]bool{ch.ID: true})
+	if plazaErr == nil && (res == nil || res.OK != 1) {
+		plazaErr = errors.New("模型目录同步未成功，请检查 API Key、协议类型与站点地址")
 	}
-	progress.OK(ctx, progress.StageDone, fmt.Sprintf("昆仔已同步 %d 个模型；余额、价格和分组倍率未提供", result.Saved))
-	return true
+	if balErr == nil || plazaErr == nil {
+		invalidateChannelRelatedCaches(ctx, d, ch.ID)
+	}
+	if balErr != nil || plazaErr != nil {
+		return errors.New(joinErrorMessages(balErr, plazaErr))
+	}
+	if res != nil {
+		progress.OK(ctx, progress.StageDone, fmt.Sprintf("同步完成（已同步 %d 个模型）", res.Saved))
+	} else {
+		progress.OK(ctx, progress.StageDone, "同步完成")
+	}
+	return nil
 }
 
 func syncChannel(c *gin.Context, d *Deps) {
@@ -1199,10 +1205,13 @@ func syncChannel(c *gin.Context, d *Deps) {
 		total:       1,
 	})
 
-	if ch.Type == storage.ChannelTypeKunzai {
-		syncKunzaiDirectory(ctx, d, ch)
+	if ch.Type == storage.ChannelTypeAPICompat {
+		if err := syncAPICompatChannel(ctx, d, ch); err != nil {
+			progress.Fail(ctx, progress.StageError, err.Error())
+		}
 		return
 	}
+
 	// 串行执行：先余额，再订阅告警，再倍率。任一步失败仍尝试下一个，但用 done 表示整体状态。
 	balErr := d.Monitor.RefreshBalance(ctx, ch)
 	var subErr error
@@ -1262,14 +1271,20 @@ func syncAllChannels(c *gin.Context, d *Deps) {
 		}
 		ctx := progress.WithObserver(baseCtx, scoped)
 
-		if ch.Type == storage.ChannelTypeKunzai {
-			if syncKunzaiDirectory(ctx, d, &ch) {
-				successCount.Add(1)
-			} else {
+		if ch.Type == storage.ChannelTypeAPICompat {
+			if err := syncAPICompatChannel(ctx, d, &ch); err != nil {
 				failedCount.Add(1)
+				scoped.Emit(progress.Event{
+					Stage:   progress.StageError,
+					Message: fmt.Sprintf("同步失败：%v", err),
+					Time:    time.Now(),
+				})
+				return
 			}
+			successCount.Add(1)
 			return
 		}
+
 		if err := d.Monitor.RefreshBalance(ctx, &ch); err != nil {
 			failedCount.Add(1)
 			scoped.Emit(progress.Event{

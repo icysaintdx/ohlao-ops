@@ -11,9 +11,12 @@ const (
 	// ChannelTypeWeixiang 微象（未象AI）自研站，没有 NewAPI 的访问令牌/分组/倍率，
 	// 只提供 Bearer yz_ 开放 API：型号清单（自带单价）+ 钱包余额。
 	ChannelTypeWeixiang ChannelType = "weixiang"
-	ChannelTypeKunzai   ChannelType = "kunzai"
 	// ChannelTypeOllama Ollama Cloud 官方云余额监控（GET /api/balance + Bearer API Key）。
 	ChannelTypeOllama ChannelType = "ollama"
+	// ChannelTypeAPICompat 通用标准协议渠道（OpenAI / Anthropic / Gemini 模型目录 + 可选自定义 JSON 余额接口）。
+	ChannelTypeAPICompat ChannelType = "api_compat"
+	// ChannelTypeLingke 灵客 AI（LingkeAI 及各类白标代理站）：支持算力余额、今日消费、模型完整定价与管理密钥接口。
+	ChannelTypeLingke ChannelType = "lingke"
 )
 
 // CredentialMode 渠道凭据模式：
