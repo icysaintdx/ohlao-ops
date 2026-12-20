@@ -30,6 +30,7 @@ const (
 	// TypeWeixiang 微象/未象AI 自研站（weixiangapi.com）：无访问令牌页、无分组无倍率，
 	// 只有开放 API + Bearer yz_ 密钥，能直接拿到型号清单（含单价）与钱包余额。
 	TypeWeixiang ChannelType = "weixiang"
+	TypeKunzai   ChannelType = "kunzai"
 	// TypeOllama Ollama Cloud 官方云余额接口（GET /api/balance + Bearer API Key）。
 	TypeOllama ChannelType = "ollama"
 )

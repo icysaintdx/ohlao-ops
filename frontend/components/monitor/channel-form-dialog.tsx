@@ -166,7 +166,7 @@ import { normalizeSecretInput } from "@/lib/form-parsers"
  * 字段命名与 channel/service.go 里的 NewAPITokenCredential / Sub2APITokenCredential 对齐。
  */
 function buildTokenCredential(form: FormState): string {
-  if (form.type === "weixiang") {
+  if (form.type === "weixiang" || form.type === "kunzai") {
     return JSON.stringify({
       api_key: normalizeSecretInput(form.weixiang_api_key),
     })
@@ -256,7 +256,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
 
   const isEdit = !!channel
   const isTokenMode = form.credential_mode === "token"
-  const isTokenOnlyType = form.type === "weixiang" || form.type === "ollama"
+  const isTokenOnlyType =
+    form.type === "weixiang" || form.type === "ollama" || form.type === "kunzai"
   const directKey = isTokenOnlyType || (isTokenMode &&
     (form.type === "newapi" ? form.newapi_token_kind : form.sub2api_token_kind) === "api_key")
   const supportsSubscription = form.type === "sub2api"
@@ -290,11 +291,11 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
 
     let tokenCredential = ""
     if (isTokenMode) {
-      if (form.type === "weixiang") {
+      if (form.type === "weixiang" || form.type === "kunzai") {
         const apiKey = form.weixiang_api_key.trim()
         const shouldSendCredential = !isEdit || modeChanged || typeChanged || !!apiKey
         if (!apiKey && shouldSendCredential) {
-          throw new Error("微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
+          throw new Error(form.type === "kunzai" ? "请填写昆仔 API Key" : "微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
         }
         if (shouldSendCredential) tokenCredential = buildTokenCredential(form)
       } else if (form.type === "ollama") {
@@ -503,10 +504,10 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
       let tokenCredential = ""
       const externalRechargeURL = validateExternalRechargeURLInput(form.external_recharge_url)
       if (isTokenMode) {
-        if (form.type === "weixiang") {
+        if (form.type === "weixiang" || form.type === "kunzai") {
           const apiKey = form.weixiang_api_key.trim()
           if (!isEdit || modeChanged || typeChanged || apiKey) {
-            if (!apiKey) throw new Error("微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
+            if (!apiKey) throw new Error(form.type === "kunzai" ? "请填写昆仔 API Key" : "微象免登录模式必须填写 yz_ 开头的开放 API 密钥")
             tokenCredential = buildTokenCredential(form)
           }
         } else if (form.type === "ollama") {
@@ -749,10 +750,20 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                     setForm({
                       ...form,
                       type: v as ChannelType,
-                      // 微象与 Ollama Cloud 仅支持 API Key 免登录模式
-                      credential_mode: v === "weixiang" || v === "ollama" ? "token" : form.credential_mode,
+                      // 微象、昆仔与 Ollama Cloud 仅支持 API Key 免登录模式
                       site_url:
-                        v === "ollama" && !form.site_url.trim() ? "https://ollama.com" : form.site_url,
+                        v === "kunzai"
+                          ? "https://api.lk888.ai"
+                          : v === "ollama" && !form.site_url.trim()
+                            ? "https://ollama.com"
+                            : form.type === "kunzai"
+                              ? ""
+                              : form.site_url,
+                      weixiang_api_key: "",
+                      credential_mode:
+                        v === "weixiang" || v === "ollama" || v === "kunzai"
+                          ? "token"
+                          : form.credential_mode,
                       usage_stats_path:
                         v === "newapi" && !form.usage_stats_path ? "/api/log/self/stat" : form.usage_stats_path,
                     })
@@ -766,6 +777,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                     <SelectItem value="sub2api">Sub2API</SelectItem>
                     <SelectItem value="newapi">NewAPI</SelectItem>
                     <SelectItem value="weixiang">微象（未象AI）</SelectItem>
+                    <SelectItem value="kunzai">昆仔 AI（LK888）</SelectItem>
                     <SelectItem value="ollama">Ollama Cloud（官方云余额）</SelectItem>
                   </SelectContent>
                 </Select>
@@ -881,7 +893,9 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                       ? "Ollama Cloud 仅支持官方 API Key（Bearer）免登录监控"
                       : form.type === "weixiang"
                         ? "微象站点没有账号密码登录，只能用 yz_ 开放 API 密钥"
-                        : undefined
+                        : form.type === "kunzai"
+                          ? "昆仔 AI 仅支持 API Key 免登录监控"
+                          : undefined
                   }
                   onClick={() => setForm({ ...form, credential_mode: "password" })}
                   className={cn(
@@ -909,13 +923,15 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                 </button>
               </div>
               <p className="text-[0.75rem] text-muted-foreground">
-                {form.type === "ollama"
-                  ? "Ollama Cloud 官方接口仅需 Bearer API Key，通过 GET /api/balance 监控套餐额度与充值包余额，不虚构消费记录、不把周期重置误记为充值。"
-                  : form.type === "weixiang"
-                    ? "微象（未象AI）自研站没有访问令牌和分组倍率，只需一把 yz_ 开头的开放 API 密钥：用它抓型号清单（含单价）和钱包余额。"
-                    : isTokenMode
-                      ? "支持直接填写 API Key (sk-...)、NewAPI 系统访问令牌或已登录 Cookie/JWT，0 登录会话不触发登录频率限制。"
-                      : "提供账号密码，系统自动登录并复用缓存会话；可能需要配合打码 provider。"}
+                {form.type === "kunzai"
+                  ? "仅同步密钥可访问的模型清单。余额、价格和分组倍率暂不可用。"
+                  : form.type === "ollama"
+                    ? "Ollama Cloud 官方接口仅需 Bearer API Key，通过 GET /api/balance 监控套餐额度与充值包余额，不虚构消费记录、不把周期重置误记为充值。"
+                    : form.type === "weixiang"
+                      ? "微象（未象AI）自研站没有访问令牌和分组倍率，只需一把 yz_ 开头的开放 API 密钥：用它抓型号清单（含单价）和钱包余额。"
+                      : isTokenMode
+                        ? "支持直接填写 API Key (sk-...)、NewAPI 系统访问令牌或已登录 Cookie/JWT，0 登录会话不触发登录频率限制。"
+                        : "提供账号密码，系统自动登录并复用缓存会话；可能需要配合打码 provider。"}
               </p>
             </div>
 
@@ -1136,6 +1152,25 @@ export function ChannelFormDialog({ open, onOpenChange, channel, onCreated }: Ch
                       </div>
                     </div>
                   )
+                ) : form.type === "kunzai" ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="kunzai-api-key">昆仔 API Key</Label>
+                    <Input
+                      id="kunzai-api-key"
+                      type="password"
+                      autoComplete="off"
+                      placeholder={
+                        isEdit && !typeChanged && channel?.token_kind === "api_key"
+                          ? "已配置，留空不修改"
+                          : "请输入有模型读取权限的 API Key"
+                      }
+                      value={form.weixiang_api_key}
+                      disabled={submitting}
+                      onChange={(event) =>
+                        setForm({ ...form, weixiang_api_key: event.target.value })
+                      }
+                    />
+                  </div>
                 ) : form.type === "ollama" ? (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">

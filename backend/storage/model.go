@@ -11,6 +11,7 @@ const (
 	// ChannelTypeWeixiang 微象（未象AI）自研站，没有 NewAPI 的访问令牌/分组/倍率，
 	// 只提供 Bearer yz_ 开放 API：型号清单（自带单价）+ 钱包余额。
 	ChannelTypeWeixiang ChannelType = "weixiang"
+	ChannelTypeKunzai   ChannelType = "kunzai"
 	// ChannelTypeOllama Ollama Cloud 官方云余额监控（GET /api/balance + Bearer API Key）。
 	ChannelTypeOllama ChannelType = "ollama"
 )
