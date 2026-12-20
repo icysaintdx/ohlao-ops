@@ -255,8 +255,7 @@ function OfferQuickActions({
   const pricingTo = buildChannelPricingLink(offer.ChannelName)
   const canConvertToSecond =
     Boolean(onOpenCalculator) &&
-    offer.Category === "video" &&
-    offer.ModelRatio > 0 &&
+    (offer.Category === "video" || offer.Category === "image" || offer.Category === "audio") &&
     offer.Platform !== "kunzai"
 
   return (
@@ -267,11 +266,11 @@ function OfferQuickActions({
           variant="outline"
           size="sm"
           className="h-7 gap-1 rounded-[var(--ui-radius)] px-2 text-xs"
-          title="按该渠道、分组、模型的 Token 价格换算视频按秒价"
+          title="用该渠道、分组、模型打开媒体计价换算器（视频 / 图片 / 音频）"
           onClick={() => onOpenCalculator?.(offer)}
         >
           <Calculator className="size-3" />
-          按秒价
+          计价
         </Button>
       ) : null}
       {offer.key_status !== "none" ? (
