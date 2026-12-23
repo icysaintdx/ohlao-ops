@@ -107,6 +107,8 @@ type channelKeyWorkspaceSummary struct {
 	OrphanGroupKeys    int `json:"orphan_group_keys"`
 	UngroupedKeyCount  int `json:"ungrouped_key_count"`
 	DuplicateGroupKeys int `json:"duplicate_group_keys"`
+	RenameableKeys     int `json:"renameable_keys"`
+	StaleAccounts      int `json:"stale_accounts"`
 }
 
 type channelKeySub2APIAccountInput struct {
@@ -351,8 +353,14 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 	groupKeyCounts := map[string]int{}
 	groupKeyCountsByID := map[int64]int{}
 	normalizeGroupName := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+	renameableKeys := 0
 	for _, rawKey := range upstreamKeys {
 		k := rawKey
+		if k.GroupID != nil {
+			if g, ok := groupByID[*k.GroupID]; ok && strings.TrimSpace(k.Name) != strings.TrimSpace(g.Name) {
+				renameableKeys++
+			}
+		}
 		enrichChannelAPIKeyRate(&k, groupByID, groupByName, snapshotByName)
 		maskedView := maskChannelAPIKeyForDisplay(k)
 		k.KeyMasked = maskedView
@@ -446,6 +454,16 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 		seenGroupKeys[groupKey] = true
 	}
 
+	staleAccounts := 0
+	for _, row := range accountRows {
+		if matchedAccountIDs[row.Baseline.ID] {
+			continue
+		}
+		if accountKeyMatchesChannel(*ch, row.Baseline) {
+			staleAccounts++
+		}
+	}
+
 	platformDefaults := buildChannelKeyPlatformDefaults(*ch, accountRows, matchedAccountIDs)
 	safeChannel := *ch
 	safeChannel.PasswordCipher = ""
@@ -480,6 +498,8 @@ func getChannelKeysWorkspace(c *gin.Context, d *Deps) {
 			OrphanGroupKeys:    orphanGroupKeys,
 			UngroupedKeyCount:  ungroupedKeys,
 			DuplicateGroupKeys: duplicateGroupKeys,
+			RenameableKeys:     renameableKeys,
+			StaleAccounts:      staleAccounts,
 		},
 	}})
 }

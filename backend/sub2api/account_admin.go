@@ -155,6 +155,29 @@ func (c *httpAccountAdminClient) UpdateAccountGroups(ctx context.Context, accoun
 	return &out, nil
 }
 
+// RenameAccount updates only the account display name via the admin API.
+func (c *httpAccountAdminClient) RenameAccount(ctx context.Context, accountID int64, name string) (*AdminAccount, error) {
+	if WriteDisabled() {
+		return nil, ErrWriteDisabled
+	}
+	if accountID <= 0 {
+		return nil, errors.New("账号 ID 无效")
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return nil, errors.New("账号名称不能为空")
+	}
+	payload := map[string]any{"name": trimmed}
+	var resp struct {
+		Data AdminAccount `json:"data"`
+	}
+	if err := c.doJSON(ctx, http.MethodPut, fmt.Sprintf("/api/v1/admin/accounts/%d", accountID), payload, nil, &resp); err != nil {
+		return nil, err
+	}
+	out := resp.Data
+	return &out, nil
+}
+
 func (c *httpAccountAdminClient) SetAccountStatus(ctx context.Context, accountID int64, status string, groupIDs *[]int64) (*AdminAccount, error) {
 	if WriteDisabled() {
 		return nil, ErrWriteDisabled

@@ -145,18 +145,34 @@ export function ChannelKeysTableCard({
 }: ChannelKeysTableCardProps) {
   const [maintenanceBusy, setMaintenanceBusy] = useState<string | null>(null)
 
-  async function runKeyMaintenance(action: "fill_missing" | "cleanup_orphans" | "dedupe", label: string) {
+  async function runKeyMaintenance(
+    action: "fill_missing" | "cleanup_orphans" | "dedupe" | "sync_key_names" | "cleanup_deleted_accounts",
+    label: string,
+  ) {
     if (!channel || !workspace?.can_write) return
     setMaintenanceBusy(action)
     try {
-      type MaintenanceItem = { action: string; key_id?: number; key_name?: string; group?: string; status: string; reason?: string }
+      type MaintenanceItem = {
+        action: string
+        key_id?: number
+        key_name?: string
+        new_name?: string
+        group?: string
+        status: string
+        reason?: string
+      }
       type MaintenanceResult = {
         dry_run: boolean
         duplicate_keys: number
         orphan_keys: number
         missing_groups: number
+        renameable_keys: number
+        stale_accounts: number
         deleted: number
         created: number
+        renamed: number
+        accounts_renamed: number
+        deleted_accounts: number
         failed: number
         items: MaintenanceItem[]
       }
@@ -172,7 +188,11 @@ export function ChannelKeysTableCard({
       }
       const sample = previewItems
         .slice(0, 10)
-        .map((item) => `${item.key_id ? `#${item.key_id} ` : ""}${item.key_name || "(新建)"}${item.group ? ` · ${item.group}` : ""}`)
+        .map((item) => {
+          const name = item.key_name || "(新建)"
+          const rename = item.new_name && item.new_name !== item.key_name ? ` → ${item.new_name}` : ""
+          return `${item.key_id ? `#${item.key_id} ` : ""}${name}${rename}${item.group ? ` · ${item.group}` : ""}`
+        })
         .join("\n")
       const more = previewItems.length > 10 ? `\n…共 ${previewItems.length} 项` : ""
       const confirmText = `${label}预览：\n${sample}${more}\n\n确认执行？`
@@ -182,10 +202,17 @@ export function ChannelKeysTableCard({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, dry_run: false }),
       })
+      const summary = [
+        result.deleted ? `删除 Key ${result.deleted}` : "",
+        result.created ? `新建 ${result.created}` : "",
+        result.renamed ? `改名 Key ${result.renamed}` : "",
+        result.accounts_renamed ? `同步账号名 ${result.accounts_renamed}` : "",
+        result.deleted_accounts ? `清理失效账号 ${result.deleted_accounts}` : "",
+      ].filter(Boolean).join("，")
       if (result.failed > 0) {
-        toast.warning(`${label}完成：删除 ${result.deleted}，新建 ${result.created}，失败 ${result.failed}`)
+        toast.warning(`${label}完成：${summary || "无变更"}，失败 ${result.failed}`)
       } else {
-        toast.success(`${label}完成：删除 ${result.deleted}，新建 ${result.created}`)
+        toast.success(`${label}完成：${summary || "无变更"}`)
       }
       await onReloadWorkspace()
     } catch (err) {
@@ -245,7 +272,7 @@ export function ChannelKeysTableCard({
       {channel && workspace ? (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/20 px-4 py-2 text-xs">
           <span className="text-muted-foreground">
-            Key 维护：同组重复 {workspace.summary.duplicate_group_keys ?? 0} · 缺 Key 分组 {workspace.summary.missing_group_count ?? 0} · 失效/孤儿 Key {workspace.summary.orphan_group_keys ?? 0}
+            Key 维护：同组重复 {workspace.summary.duplicate_group_keys ?? 0} · 缺 Key 分组 {workspace.summary.missing_group_count ?? 0} · 失效/孤儿 Key {workspace.summary.orphan_group_keys ?? 0} · 待同步名称 {workspace.summary.renameable_keys ?? 0} · 失效本地账号 {workspace.summary.stale_accounts ?? 0}
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
@@ -283,6 +310,30 @@ export function ChannelKeysTableCard({
             >
               {maintenanceBusy === "cleanup_orphans" ? <Loader2 className="size-3 animate-spin" /> : null}
               清理失效 Key ({workspace.summary.orphan_group_keys ?? 0})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1 rounded-[var(--ui-radius)] px-2.5 text-xs"
+              disabled={!workspace.can_write || maintenanceBusy !== null || (workspace.summary.renameable_keys ?? 0) === 0}
+              title={!workspace.can_write ? workspace.write_disabled_reason || "只读保护" : "把上游 Key 名称同步为当前分组名称，并同步本地账号显示名"}
+              onClick={() => void runKeyMaintenance("sync_key_names", "同步 Key 名称")}
+            >
+              {maintenanceBusy === "sync_key_names" ? <Loader2 className="size-3 animate-spin" /> : null}
+              同步 Key 名 ({workspace.summary.renameable_keys ?? 0})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1 rounded-[var(--ui-radius)] border-danger/35 px-2.5 text-xs text-danger hover:bg-danger/10 hover:text-danger"
+              disabled={!workspace.can_write || maintenanceBusy !== null || (workspace.summary.stale_accounts ?? 0) === 0}
+              title={!workspace.can_write ? workspace.write_disabled_reason || "只读保护" : "上游 Key 已被删除但本地中转站仍有账号，清理这些失效账号"}
+              onClick={() => void runKeyMaintenance("cleanup_deleted_accounts", "清理已删 Key 的本地账号")}
+            >
+              {maintenanceBusy === "cleanup_deleted_accounts" ? <Loader2 className="size-3 animate-spin" /> : null}
+              清理失效账号 ({workspace.summary.stale_accounts ?? 0})
             </Button>
           </div>
         </div>
