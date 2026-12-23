@@ -136,7 +136,7 @@ export function LocalGroupManagerDialog({ open, onOpenChange, onChanged }: Local
         <DialogHeader>
           <DialogTitle>本地 Sub2API 分组管理</DialogTitle>
           <DialogDescription>
-            在 OPS 中直接查询、新建、修改名称/倍率/状态、删除本地分组，无需登录 Sub2API。
+            在 OPS 中直接查询、新建、修改名称/倍率/状态、删除本地分组，无需登录 Sub2API。“未分组”不是本地分组实体，只代表尚未加入任何启用分组的账号，请到分组运营的“未分组”卡片处理。
           </DialogDescription>
         </DialogHeader>
 
@@ -189,6 +189,9 @@ export function LocalGroupManagerDialog({ open, onOpenChange, onChanged }: Local
         </div>
 
         <div className="max-h-72 overflow-y-auto rounded-[var(--ui-radius)] border border-border">
+          <div className="border-b border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground tabular-nums">
+            共 {groups.length} 个本地分组
+          </div>
           {loading ? (
             <div className="p-4 text-center text-xs text-muted-foreground">加载本地分组…</div>
           ) : groups.length === 0 ? (

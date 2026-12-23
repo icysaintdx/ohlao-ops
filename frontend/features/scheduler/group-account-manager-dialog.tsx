@@ -13,6 +13,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { apiFetch } from "@/lib/api"
 import type { OHLaoSchedulerAccount, OHLaoSchedulerGroup } from "@/lib/api-types"
 
@@ -20,6 +27,7 @@ interface GroupAccountManagerDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   group: OHLaoSchedulerGroup | null
+  groups?: OHLaoSchedulerGroup[]
   accounts: OHLaoSchedulerAccount[]
   onChanged: () => void | Promise<void>
 }
@@ -28,18 +36,24 @@ export function GroupAccountManagerDialog({
   open,
   onOpenChange,
   group,
+  groups = [],
   accounts,
   onChanged,
 }: GroupAccountManagerDialogProps) {
   const [query, setQuery] = useState("")
   const [busyKey, setBusyKey] = useState<string | null>(null)
+  const [targets, setTargets] = useState<Record<number, string>>({})
+  const isUngrouped = group?.id === 0 || group?.name === "未分组"
 
   const inGroup = useMemo(() => {
     if (!group) return []
+    if (isUngrouped) return accounts.filter((a) => !(a.groups?.length))
+    const groupName = group.name.trim()
     return accounts.filter(
-      (a) => a.groups?.includes(group.name) || a.group_rates?.some((gr) => gr.id === group.id),
+      (a) => a.groups?.some((name) => name.trim() === groupName)
+        || a.group_rates?.some((gr) => gr.id === group.id || gr.name.trim() === groupName),
     )
-  }, [accounts, group])
+  }, [accounts, group, isUngrouped])
 
   const inGroupIDs = useMemo(() => new Set(inGroup.map((a) => a.id)), [inGroup])
 
@@ -114,6 +128,32 @@ export function GroupAccountManagerDialog({
     }
   }
 
+  async function moveToGroup(account: OHLaoSchedulerAccount) {
+    const targetID = Number(targets[account.id] || 0)
+    if (!targetID) {
+      toast.error("请先选择要移入的分组")
+      return
+    }
+    setBusyKey(`move:${account.id}`)
+    try {
+      const res = await apiFetch<{ added: number; exists: number; failed: number }>(`/ohlao/scheduler/groups/${targetID}/accounts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_ids: [account.id], priority: 10, reason: "assign ungrouped account from OPS" }),
+      })
+      if (res.failed > 0) {
+        toast.warning(`账号「${account.name}」移入失败`)
+      } else {
+        toast.success(`已将「${account.name}」移入所选分组`)
+      }
+      await onChanged()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "移入分组失败")
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
   async function deleteAccount(account: OHLaoSchedulerAccount) {
     if (!window.confirm(`确认彻底删除 Sub2API 账号「${account.name}」(#${account.id})？删除后不可恢复。`)) return
     setBusyKey(`delete:${account.id}`)
@@ -132,9 +172,11 @@ export function GroupAccountManagerDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>管理分组账号 · {group?.name || "—"}</DialogTitle>
+          <DialogTitle>{isUngrouped ? "处理未分组账号" : `管理分组账号 · ${group?.name || "—"}`}</DialogTitle>
           <DialogDescription>
-            账号可同时属于多个分组。这里可以把已有账号直接添加到本组、从本组移出，或删除 Sub2API 账号。
+            {isUngrouped
+              ? "“未分组”不是本地分组实体，只代表尚未加入任何启用分组的账号。可以在这里把账号移入指定分组，或直接删除账号。"
+              : "账号可同时属于多个分组。这里可以把已有账号直接添加到本组、从本组移出，或删除 Sub2API 账号。"}
           </DialogDescription>
         </DialogHeader>
 
@@ -142,11 +184,14 @@ export function GroupAccountManagerDialog({
           <div className="space-y-4">
             <div>
               <p className="mb-1.5 text-sm font-medium">
-                本组账号（{inGroup.length}）· 分组倍率 <span className="font-mono">{formatRate(group.rate_multiplier)}</span>
+                {isUngrouped ? "未分组账号" : "本组账号"}（{inGroup.length}）
+                {!isUngrouped ? <> · 分组倍率 <span className="font-mono">{formatRate(group.rate_multiplier)}</span></> : null}
               </p>
               <div className="space-y-1.5">
                 {inGroup.length === 0 ? (
-                  <p className="rounded-md border border-dashed px-3 py-4 text-center text-xs text-muted-foreground">本组暂无账号</p>
+                  <p className="rounded-md border border-dashed px-3 py-4 text-center text-xs text-muted-foreground">
+                    {isUngrouped ? "当前没有未分组账号" : "本组暂无账号"}
+                  </p>
                 ) : (
                   inGroup.map((account) => (
                     <div key={account.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2">
@@ -170,22 +215,53 @@ export function GroupAccountManagerDialog({
                           {account.platform} · {account.upstream_channel_name || "本地/未匹配上游"} / {account.upstream_group || "—"}
                           {account.error_title ? ` · ${account.error_title}` : ""}
                         </p>
-                        <p className="mt-0.5 truncate text-xs text-muted-foreground" title={`本组 ${accountGroupRate(account, group)} · 全部 ${accountRatesSummary(account)}`}>
-                          倍率：<span className="font-mono text-foreground">{accountGroupRate(account, group)}</span> · {accountRatesSummary(account)}
+                        <p className="mt-0.5 truncate text-xs text-muted-foreground" title={isUngrouped ? accountRatesSummary(account) : `本组 ${accountGroupRate(account, group)} · 全部 ${accountRatesSummary(account)}`}>
+                          {isUngrouped ? "当前分组：未分组" : <>倍率：<span className="font-mono text-foreground">{accountGroupRate(account, group)}</span> · {accountRatesSummary(account)}</>}
                         </p>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-7 gap-1 text-xs"
-                          disabled={busyKey !== null}
-                          onClick={() => void removeAccount(account)}
-                        >
-                          {busyKey === `remove:${account.id}` ? <Loader2 className="size-3 animate-spin" /> : <UserMinus className="size-3" />}
-                          移出本组
-                        </Button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {isUngrouped ? (
+                          <>
+                            <Select
+                              value={targets[account.id] || ""}
+                              onValueChange={(value) => setTargets((prev) => ({ ...prev, [account.id]: value }))}
+                            >
+                              <SelectTrigger className="h-7 w-40 text-xs">
+                                <SelectValue placeholder="选择目标分组" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {groups.filter((candidate) => candidate.id > 0 && candidate.name !== "未分组").map((candidate) => (
+                                  <SelectItem key={candidate.id} value={String(candidate.id)}>
+                                    {candidate.name} (#{candidate.id})
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 gap-1 text-xs"
+                              disabled={busyKey !== null || !targets[account.id]}
+                              onClick={() => void moveToGroup(account)}
+                            >
+                              {busyKey === `move:${account.id}` ? <Loader2 className="size-3 animate-spin" /> : <UserPlus className="size-3" />}
+                              移入分组
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 gap-1 text-xs"
+                            disabled={busyKey !== null}
+                            onClick={() => void removeAccount(account)}
+                          >
+                            {busyKey === `remove:${account.id}` ? <Loader2 className="size-3 animate-spin" /> : <UserMinus className="size-3" />}
+                            移出本组
+                          </Button>
+                        )}
                         <Button
                           type="button"
                           size="sm"
@@ -204,7 +280,8 @@ export function GroupAccountManagerDialog({
               </div>
             </div>
 
-            <div>
+            {!isUngrouped ? (
+              <div>
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                 <p className="text-sm font-medium">添加已有账号到本组</p>
                 <Input
@@ -249,6 +326,7 @@ export function GroupAccountManagerDialog({
                 )}
               </div>
             </div>
+            ) : null}
           </div>
         )}
       </DialogContent>

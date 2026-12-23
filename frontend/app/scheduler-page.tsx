@@ -214,6 +214,19 @@ export default function SchedulerPage() {
     }
   }, [items])
 
+  const groupSummary = useMemo(() => {
+    const groups = snapshot.data?.groups ?? []
+    const groupedNames = new Set(
+      items.flatMap((a) => (a.groups ?? []).map((name) => name.trim())).filter(Boolean),
+    )
+    return {
+      totalGroups: groups.length,
+      emptyGroups: groups.filter((g) => !groupedNames.has(g.name.trim())).length,
+      ungroupedAccounts: items.filter((a) => !(a.groups?.length)).length,
+      totalAccounts: items.length,
+    }
+  }, [items, snapshot.data?.groups])
+
   function toggleSection(name: string) {
     setExpandedSection((current) => current === name ? null : name)
   }
@@ -708,6 +721,7 @@ export default function SchedulerPage() {
             onViewModeChange={setViewMode}
             riskFilter={riskFilter}
             onRiskFilterChange={setRiskFilter}
+            groupSummary={groupSummary}
             input={input}
             onInputChange={setInput}
             query={query}
@@ -763,6 +777,7 @@ export default function SchedulerPage() {
           if (!open) setManageGroup(null)
         }}
         group={manageGroup}
+        groups={snapshot.data?.groups ?? []}
         accounts={snapshot.data?.items ?? []}
         onChanged={async () => {
           await snapshot.refetch()

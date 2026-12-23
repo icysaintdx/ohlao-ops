@@ -68,6 +68,12 @@ export interface SchedulerGroupSectionsPanelProps {
   onTogglePriorityLock?: (groupID: number, groupName: string, platform: string, lock: boolean) => void
   riskFilter?: GroupRiskFilter
   onRiskFilterChange?: (filter: GroupRiskFilter) => void
+  groupSummary?: {
+    totalGroups: number
+    emptyGroups: number
+    ungroupedAccounts: number
+    totalAccounts: number
+  }
 }
 
 export function SchedulerGroupSectionsPanel({
@@ -107,6 +113,7 @@ export function SchedulerGroupSectionsPanel({
   onTogglePriorityLock,
   riskFilter = "all",
   onRiskFilterChange,
+  groupSummary,
 }: SchedulerGroupSectionsPanelProps) {
   function countInvertedInSection(section: AccountSection): number {
     if (!rateByKey || rateByKey.size === 0) return 0
@@ -136,6 +143,14 @@ export function SchedulerGroupSectionsPanel({
         <div className="flex flex-wrap items-center gap-2">
           <div>
             <CardTitle className="text-base font-semibold">分组调度与毛利总览</CardTitle>
+            {groupMode === "group" && groupSummary ? (
+              <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                共 {groupSummary.totalGroups} 个分组
+                {groupSummary.emptyGroups > 0 ? `（含 ${groupSummary.emptyGroups} 个暂无账号）` : ""}
+                {" · "}{groupSummary.totalAccounts} 个账号
+                {groupSummary.ungroupedAccounts > 0 ? ` · 未分组 ${groupSummary.ungroupedAccounts}` : ""}
+              </p>
+            ) : null}
           </div>
           <Segmented
             ariaLabel="分组维度"
@@ -315,10 +330,10 @@ export function SchedulerGroupSectionsPanel({
                             className="h-7 gap-1 px-2 text-[0.75rem]"
                             disabled={!canWrite}
                             onClick={() => onManageGroupAccounts(section.group!)}
-                            title="管理该分组内的账号：添加已有账号到本组、从本组移除、删除账号"
+                            title={section.group.id === 0 ? "处理未分组账号：移入指定分组或删除账号" : "管理该分组内的账号：添加已有账号到本组、从本组移除、删除账号"}
                           >
                             <UserPlus className="size-3" />
-                            管理账号
+                            {section.group.id === 0 ? "处理账号" : "管理账号"}
                           </Button>
                         ) : null}
                         <Button
@@ -445,7 +460,7 @@ export function SchedulerGroupSectionsPanel({
                             onClick={() => onManageGroupAccounts(section.group!)}
                           >
                             <UserPlus className="size-3.5" />
-                            管理账号
+                            {section.group.id === 0 ? "处理账号" : "管理账号"}
                           </Button>
                         ) : null}
                         <Button
