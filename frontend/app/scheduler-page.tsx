@@ -214,6 +214,27 @@ export default function SchedulerPage() {
     }
   }, [items])
 
+  const groupSummary = useMemo(() => {
+    const groups = snapshot.data?.groups ?? []
+    const groupedNames = new Set(
+      items.flatMap((a) => (a.groups ?? []).map((name) => name.trim())).filter(Boolean),
+    )
+    return {
+      totalGroups: groups.length,
+      emptyGroups: groups.filter((g) => !groupedNames.has(g.name.trim())).length,
+      ungroupedAccounts: items.filter((a) => !(a.groups?.length)).length,
+      totalAccounts: items.length,
+    }
+  }, [items, snapshot.data?.groups])
+
+  const manageGroup = useMemo<OHLaoSchedulerGroup | null>(() => {
+    if (manageGroupID === null) return null
+    if (manageGroupID === 0) {
+      return { id: 0, name: "未分组", platform: "", status: "", rate_multiplier: 0 }
+    }
+    return (snapshot.data?.groups ?? []).find((g) => g.id === manageGroupID) ?? null
+  }, [manageGroupID, snapshot.data?.groups])
+
   function toggleSection(name: string) {
     setExpandedSection((current) => current === name ? null : name)
   }
@@ -711,6 +732,7 @@ export default function SchedulerPage() {
             onViewModeChange={setViewMode}
             riskFilter={riskFilter}
             onRiskFilterChange={setRiskFilter}
+            groupSummary={groupSummary}
             input={input}
             onInputChange={setInput}
             query={query}
@@ -758,7 +780,8 @@ export default function SchedulerPage() {
         onOpenChange={(open) => {
           if (!open) setManageGroupID(null)
         }}
-        group={manageGroupID !== null ? (snapshot.data?.groups ?? []).find((g) => g.id === manageGroupID) ?? null : null}
+        group={manageGroup}
+        groups={snapshot.data?.groups ?? []}
         accounts={snapshot.data?.items ?? []}
         canWrite={canWrite}
         onChanged={async () => {

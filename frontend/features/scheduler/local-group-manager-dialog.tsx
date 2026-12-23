@@ -232,7 +232,7 @@ export function LocalGroupManagerDialog({
         <DialogHeader>
           <DialogTitle>本地 Sub2API 分组管理</DialogTitle>
           <DialogDescription>
-            在 OPS 中直接查询、新建、修改名称/倍率/状态及删除本地销售分组。
+            在 OPS 中直接查询、新建、修改名称/倍率/状态及删除本地销售分组。“未分组”不是本地分组实体，只代表尚未加入任何启用分组的账号，请到分组运营的“未分组”卡片处理。
           </DialogDescription>
         </DialogHeader>
 
