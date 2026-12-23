@@ -618,6 +618,10 @@ export interface ChannelGroupSyncPolicy {
   enabled: boolean
   mode: "observe" | "apply" | string
   group_pattern: string
+  group_names?: string[]
+  interval_minutes?: number
+  auto_rename_keys?: boolean
+  auto_cleanup_stale_accounts?: boolean
   platform: string
   base_url: string
   group_ids: number[]
@@ -635,6 +639,10 @@ export interface ChannelGroupSyncPolicyInput {
   enabled: boolean
   mode: "observe" | "apply"
   group_pattern: string
+  group_names?: string[]
+  interval_minutes?: number
+  auto_rename_keys?: boolean
+  auto_cleanup_stale_accounts?: boolean
   platform: string
   base_url: string
   group_ids: number[]
@@ -671,6 +679,9 @@ export interface ChannelGroupSyncResult {
   orphan_keys?: number
   deleted_keys?: number
   provisioned: number
+  keys_renamed?: number
+  accounts_renamed?: number
+  stale_accounts_deleted?: number
   failed: number
   skipped: number
   warnings?: string[]

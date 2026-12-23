@@ -81,6 +81,7 @@ import {
 } from "@/features/scheduler/account-views"
 import { SchedulerGroupSectionsPanel } from "@/features/scheduler/group-sections-panel"
 import { GroupAccountManagerDialog } from "@/features/scheduler/group-account-manager-dialog"
+import { LocalGroupManagerDialog } from "@/features/scheduler/local-group-manager-dialog"
 import { GroupRateMonitorPanel } from "@/features/operations/rate-monitor-panel"
 
 const ChannelAPIKeysDialog = lazy(() =>
@@ -115,6 +116,7 @@ export default function SchedulerPage() {
   const [rateGuardSavingID, setRateGuardSavingID] = useState<number | null>(null)
   const [busyLockGroupID, setBusyLockGroupID] = useState<number | null>(null)
   const [manageGroup, setManageGroup] = useState<OHLaoSchedulerGroup | null>(null)
+  const [localGroupsOpen, setLocalGroupsOpen] = useState(false)
   const [verifyingUpstream, setVerifyingUpstream] = useState(false)
   const [deletingAccountID, setDeletingAccountID] = useState<number | null>(null)
   const [economicsRows, setEconomicsRows] = useState<OHLaoGroupEconomicsRow[]>([])
@@ -585,6 +587,17 @@ export default function SchedulerPage() {
               variant="outline"
               size="sm"
               className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs"
+              onClick={() => setLocalGroupsOpen(true)}
+              title="新建、改名、调倍率、停用或删除本地 Sub2API 分组"
+            >
+              <Route className="size-3.5" />
+              本地分组管理
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 rounded-[var(--ui-radius)] text-xs"
               disabled={verifyingUpstream || !queriesEnabled}
               onClick={() => void handleVerifyUpstreamStatus()}
               title="立即拉取所有上游渠道的分组目录，更新账号的上游分组存在/已删除状态"
@@ -732,6 +745,13 @@ export default function SchedulerPage() {
         </>
       )}
 
+      <LocalGroupManagerDialog
+        open={localGroupsOpen}
+        onOpenChange={setLocalGroupsOpen}
+        onChanged={async () => {
+          await triggerRefresh()
+        }}
+      />
       <GroupAccountCheckDialog
         state={groupCheck}
         onOpenChange={(open) => setGroupCheck((current) => ({ ...current, open }))}

@@ -27,35 +27,43 @@ const (
 // channelGroupSyncPolicyInput is shared by PUT policy and the one-shot preview/run
 // endpoints, so operators can test a draft before saving it.
 type channelGroupSyncPolicyInput struct {
-	Enabled                 bool    `json:"enabled"`
-	Mode                    string  `json:"mode"`
-	GroupPattern            string  `json:"group_pattern"`
-	Platform                string  `json:"platform"`
-	BaseURL                 string  `json:"base_url"`
-	GroupIDs                []int64 `json:"group_ids"`
-	Priority                int     `json:"priority"`
-	Concurrency             int     `json:"concurrency"`
-	KeyPrefix               string  `json:"key_prefix"`
-	ConfirmMixedChannelRisk bool    `json:"confirm_mixed_channel_risk"`
-	AutoDeleteOrphanKeys    bool    `json:"auto_delete_orphan_keys"`
+	Enabled                  bool     `json:"enabled"`
+	Mode                     string   `json:"mode"`
+	GroupPattern             string   `json:"group_pattern"`
+	GroupNames               []string `json:"group_names"`
+	IntervalMinutes          int      `json:"interval_minutes"`
+	AutoRenameKeys           bool     `json:"auto_rename_keys"`
+	AutoCleanupStaleAccounts bool     `json:"auto_cleanup_stale_accounts"`
+	Platform                 string   `json:"platform"`
+	BaseURL                  string   `json:"base_url"`
+	GroupIDs                 []int64  `json:"group_ids"`
+	Priority                 int      `json:"priority"`
+	Concurrency              int      `json:"concurrency"`
+	KeyPrefix                string   `json:"key_prefix"`
+	ConfirmMixedChannelRisk  bool     `json:"confirm_mixed_channel_risk"`
+	AutoDeleteOrphanKeys     bool     `json:"auto_delete_orphan_keys"`
 }
 
 type channelGroupSyncPolicyView struct {
-	ChannelID               uint                    `json:"channel_id"`
-	Enabled                 bool                    `json:"enabled"`
-	Mode                    string                  `json:"mode"`
-	GroupPattern            string                  `json:"group_pattern"`
-	Platform                string                  `json:"platform"`
-	BaseURL                 string                  `json:"base_url"`
-	GroupIDs                []int64                 `json:"group_ids"`
-	Priority                int                     `json:"priority"`
-	Concurrency             int                     `json:"concurrency"`
-	KeyPrefix               string                  `json:"key_prefix"`
-	ConfirmMixedChannelRisk bool                    `json:"confirm_mixed_channel_risk"`
-	AutoDeleteOrphanKeys    bool                    `json:"auto_delete_orphan_keys"`
-	LastRunAt               *time.Time              `json:"last_run_at,omitempty"`
-	LastResult              *channelGroupSyncResult `json:"last_result,omitempty"`
-	UpdatedAt               *time.Time              `json:"updated_at,omitempty"`
+	ChannelID                uint                    `json:"channel_id"`
+	Enabled                  bool                    `json:"enabled"`
+	Mode                     string                  `json:"mode"`
+	GroupPattern             string                  `json:"group_pattern"`
+	GroupNames               []string                `json:"group_names"`
+	IntervalMinutes          int                     `json:"interval_minutes"`
+	AutoRenameKeys           bool                    `json:"auto_rename_keys"`
+	AutoCleanupStaleAccounts bool                    `json:"auto_cleanup_stale_accounts"`
+	Platform                 string                  `json:"platform"`
+	BaseURL                  string                  `json:"base_url"`
+	GroupIDs                 []int64                 `json:"group_ids"`
+	Priority                 int                     `json:"priority"`
+	Concurrency              int                     `json:"concurrency"`
+	KeyPrefix                string                  `json:"key_prefix"`
+	ConfirmMixedChannelRisk  bool                    `json:"confirm_mixed_channel_risk"`
+	AutoDeleteOrphanKeys     bool                    `json:"auto_delete_orphan_keys"`
+	LastRunAt                *time.Time              `json:"last_run_at,omitempty"`
+	LastResult               *channelGroupSyncResult `json:"last_result,omitempty"`
+	UpdatedAt                *time.Time              `json:"updated_at,omitempty"`
 }
 
 type channelGroupSyncItem struct {
@@ -85,6 +93,9 @@ type channelGroupSyncResult struct {
 	OrphanKeys       int                    `json:"orphan_keys"`
 	DeletedKeys      int                    `json:"deleted_keys"`
 	Provisioned      int                    `json:"provisioned"`
+	KeysRenamed      int                    `json:"keys_renamed,omitempty"`
+	AccountsRenamed  int                    `json:"accounts_renamed,omitempty"`
+	StaleDeleted     int                    `json:"stale_accounts_deleted,omitempty"`
 	Failed           int                    `json:"failed"`
 	Skipped          int                    `json:"skipped"`
 	Warnings         []string               `json:"warnings,omitempty"`
@@ -109,9 +120,10 @@ func defaultChannelGroupSyncPolicy(channelID uint) storage.OHLaoChannelGroupSync
 		Mode:           channelGroupSyncModeObserve,
 		Platform:       "openai",
 		GroupIDsJSON:   "[]",
+		GroupNamesJSON: "[]",
 		Priority:       10,
 		Concurrency:    10,
-		KeyPrefix:      "ops",
+		KeyPrefix:      "",
 		LastResultJSON: "{}",
 	}
 }
@@ -132,6 +144,39 @@ func decodeChannelGroupSyncGroupIDs(raw string) []int64 {
 	return cleaned
 }
 
+func decodeChannelGroupSyncGroupNames(raw string) []string {
+	out := []string{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	cleaned := make([]string, 0, len(out))
+	seen := make(map[string]bool, len(out))
+	for _, name := range out {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[strings.ToLower(name)] {
+			continue
+		}
+		seen[strings.ToLower(name)] = true
+		cleaned = append(cleaned, name)
+	}
+	return cleaned
+}
+
+func encodeChannelGroupSyncGroupNames(names []string) string {
+	cleaned := make([]string, 0, len(names))
+	seen := map[string]bool{}
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[strings.ToLower(name)] {
+			continue
+		}
+		seen[strings.ToLower(name)] = true
+		cleaned = append(cleaned, name)
+	}
+	raw, _ := json.Marshal(cleaned)
+	return string(raw)
+}
+
 func normalizeChannelGroupSyncPolicy(in channelGroupSyncPolicyInput, channelID uint) (storage.OHLaoChannelGroupSyncPolicy, error) {
 	out := defaultChannelGroupSyncPolicy(channelID)
 	out.Enabled = in.Enabled
@@ -146,6 +191,15 @@ func normalizeChannelGroupSyncPolicy(in channelGroupSyncPolicyInput, channelID u
 			return out, fmt.Errorf("分组匹配正则无效: %w", err)
 		}
 	}
+	out.GroupNamesJSON = encodeChannelGroupSyncGroupNames(in.GroupNames)
+	out.IntervalMinutes = in.IntervalMinutes
+	if out.IntervalMinutes < 0 {
+		out.IntervalMinutes = 0
+	} else if out.IntervalMinutes > 24*60 {
+		out.IntervalMinutes = 24 * 60
+	}
+	out.AutoRenameKeys = in.AutoRenameKeys
+	out.AutoCleanupStaleAccounts = in.AutoCleanupStaleAccounts
 	platform := strings.ToLower(strings.TrimSpace(in.Platform))
 	if platform == "auto" {
 		platform = ""
@@ -184,9 +238,6 @@ func normalizeChannelGroupSyncPolicy(in channelGroupSyncPolicyInput, channelID u
 		out.Concurrency = 200
 	}
 	out.KeyPrefix = strings.TrimSpace(in.KeyPrefix)
-	if out.KeyPrefix == "" {
-		out.KeyPrefix = "ops"
-	}
 	out.ConfirmMixedChannelRisk = in.ConfirmMixedChannelRisk
 	out.AutoDeleteOrphanKeys = in.AutoDeleteOrphanKeys
 	return out, nil
@@ -207,36 +258,44 @@ func channelGroupSyncPolicyFromInput(in channelGroupSyncPolicyInput, channelID u
 
 func channelGroupSyncPolicyToInput(p storage.OHLaoChannelGroupSyncPolicy) channelGroupSyncPolicyInput {
 	return channelGroupSyncPolicyInput{
-		Enabled:                 p.Enabled,
-		Mode:                    p.Mode,
-		GroupPattern:            p.GroupPattern,
-		Platform:                p.Platform,
-		BaseURL:                 p.BaseURL,
-		GroupIDs:                decodeChannelGroupSyncGroupIDs(p.GroupIDsJSON),
-		Priority:                p.Priority,
-		Concurrency:             p.Concurrency,
-		KeyPrefix:               p.KeyPrefix,
-		ConfirmMixedChannelRisk: p.ConfirmMixedChannelRisk,
-		AutoDeleteOrphanKeys:    p.AutoDeleteOrphanKeys,
+		Enabled:                  p.Enabled,
+		Mode:                     p.Mode,
+		GroupPattern:             p.GroupPattern,
+		GroupNames:               decodeChannelGroupSyncGroupNames(p.GroupNamesJSON),
+		IntervalMinutes:          p.IntervalMinutes,
+		AutoRenameKeys:           p.AutoRenameKeys,
+		AutoCleanupStaleAccounts: p.AutoCleanupStaleAccounts,
+		Platform:                 p.Platform,
+		BaseURL:                  p.BaseURL,
+		GroupIDs:                 decodeChannelGroupSyncGroupIDs(p.GroupIDsJSON),
+		Priority:                 p.Priority,
+		Concurrency:              p.Concurrency,
+		KeyPrefix:                p.KeyPrefix,
+		ConfirmMixedChannelRisk:  p.ConfirmMixedChannelRisk,
+		AutoDeleteOrphanKeys:     p.AutoDeleteOrphanKeys,
 	}
 }
 
 func channelGroupSyncPolicyViewOf(p storage.OHLaoChannelGroupSyncPolicy) channelGroupSyncPolicyView {
 	view := channelGroupSyncPolicyView{
-		ChannelID:               p.ChannelID,
-		Enabled:                 p.Enabled,
-		Mode:                    p.Mode,
-		GroupPattern:            p.GroupPattern,
-		Platform:                p.Platform,
-		BaseURL:                 p.BaseURL,
-		GroupIDs:                decodeChannelGroupSyncGroupIDs(p.GroupIDsJSON),
-		Priority:                p.Priority,
-		Concurrency:             p.Concurrency,
-		KeyPrefix:               p.KeyPrefix,
-		ConfirmMixedChannelRisk: p.ConfirmMixedChannelRisk,
-		AutoDeleteOrphanKeys:    p.AutoDeleteOrphanKeys,
-		LastRunAt:               p.LastRunAt,
-		UpdatedAt:               &p.UpdatedAt,
+		ChannelID:                p.ChannelID,
+		Enabled:                  p.Enabled,
+		Mode:                     p.Mode,
+		GroupPattern:             p.GroupPattern,
+		GroupNames:               decodeChannelGroupSyncGroupNames(p.GroupNamesJSON),
+		IntervalMinutes:          p.IntervalMinutes,
+		AutoRenameKeys:           p.AutoRenameKeys,
+		AutoCleanupStaleAccounts: p.AutoCleanupStaleAccounts,
+		Platform:                 p.Platform,
+		BaseURL:                  p.BaseURL,
+		GroupIDs:                 decodeChannelGroupSyncGroupIDs(p.GroupIDsJSON),
+		Priority:                 p.Priority,
+		Concurrency:              p.Concurrency,
+		KeyPrefix:                p.KeyPrefix,
+		ConfirmMixedChannelRisk:  p.ConfirmMixedChannelRisk,
+		AutoDeleteOrphanKeys:     p.AutoDeleteOrphanKeys,
+		LastRunAt:                p.LastRunAt,
+		UpdatedAt:                &p.UpdatedAt,
 	}
 	if strings.TrimSpace(p.LastResultJSON) != "" && p.LastResultJSON != "{}" {
 		var res channelGroupSyncResult
@@ -265,7 +324,7 @@ func saveChannelGroupSyncPolicy(ctx context.Context, d *Deps, p storage.OHLaoCha
 	p.UpdatedAt = time.Now()
 	return d.DB.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "channel_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"enabled", "mode", "group_pattern", "platform", "base_url", "group_ids_json", "priority", "concurrency", "key_prefix", "confirm_mixed_channel_risk", "auto_delete_orphan_keys", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"enabled", "mode", "group_pattern", "group_names_json", "interval_minutes", "auto_rename_keys", "auto_cleanup_stale_accounts", "platform", "base_url", "group_ids_json", "priority", "concurrency", "key_prefix", "confirm_mixed_channel_risk", "auto_delete_orphan_keys", "updated_at"}),
 	}).Create(&p).Error
 }
 
@@ -303,17 +362,14 @@ func channelGroupSyncBaseURL(policyBaseURL, channelSiteURL, platform string) str
 	if base == "" {
 		return ""
 	}
-	if strings.EqualFold(platform, "openai") && !strings.HasSuffix(strings.ToLower(base), "/v1") {
-		base += "/v1"
-	}
+	// Keep the configured upstream base URL verbatim. Many providers already
+	// expose an OpenAI-compatible endpoint at the site root without /v1.
+	_ = platform
 	return base
 }
 
 func sanitizeChannelGroupKeyName(prefix, groupName string) string {
 	p := strings.TrimSpace(prefix)
-	if p == "" {
-		p = "ops"
-	}
 	g := strings.TrimSpace(groupName)
 	replacer := strings.NewReplacer(" ", "-", "/", "-", "\\", "-", "\t", "-", "\n", "-")
 	g = replacer.Replace(g)
@@ -324,7 +380,10 @@ func sanitizeChannelGroupKeyName(prefix, groupName string) string {
 	if g == "" {
 		g = "group"
 	}
-	name := p + "-" + g
+	name := g
+	if p != "" {
+		name = p + "-" + g
+	}
 	runes := []rune(name)
 	if len(runes) > 80 {
 		name = string(runes[:80])
@@ -345,6 +404,23 @@ func upstreamKeyBelongsToGroup(k connector.APIKey, g connector.APIKeyGroup) bool
 		return true
 	}
 	return false
+}
+
+func upstreamGroupSelectedByPolicy(policy storage.OHLaoChannelGroupSyncPolicy, name string) bool {
+	selected := decodeChannelGroupSyncGroupNames(policy.GroupNamesJSON)
+	if len(selected) > 0 {
+		hit := false
+		for _, item := range selected {
+			if strings.EqualFold(strings.TrimSpace(item), strings.TrimSpace(name)) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return false
+		}
+	}
+	return upstreamGroupMatchesPattern(policy.GroupPattern, name)
 }
 
 func upstreamGroupMatchesPattern(pattern string, name string) bool {
@@ -436,29 +512,51 @@ func reconcileChannelUpstreamGroups(
 			res.CoveredGroups++
 			continue
 		}
-		if !upstreamGroupMatchesPattern(policy.GroupPattern, group.Name) {
+		if !upstreamGroupSelectedByPolicy(policy, group.Name) {
 			res.Skipped++
 			continue
 		}
 		res.MatchedGroups++
+		accountName := channelGroupSyncAccountName(ch, group.Name)
+		plat := channelGroupSyncPlatform(policy.Platform, group)
+		base := channelGroupSyncBaseURL(policy.BaseURL, ch.SiteURL, plat)
 		if len(groupKeys) > 0 {
 			res.ExistingUnsynced++
-			res.Skipped++
-			res.Items = append(res.Items, channelGroupSyncItem{
+			key := groupKeys[0]
+			keyName := sanitizeChannelGroupKeyName(policy.KeyPrefix, group.Name)
+			item := channelGroupSyncItem{
 				UpstreamGroupID:   group.ID,
 				UpstreamGroupName: group.Name,
 				Ratio:             group.Ratio,
-				Status:            "skipped",
-				Reason:            "上游分组已有密钥但尚未接入 Sub2API；请先在当前页面手动接入，避免重复建 Key",
-			})
+				Platform:          plat,
+				BaseURL:           base,
+				KeyName:           key.Name,
+				AccountName:       accountName,
+				LocalGroupIDs:     localGroupIDs,
+				UpstreamKeyID:     key.ID,
+				Status:            "planned",
+				Reason:            "上游分组已有密钥但尚未接入 Sub2API；自动接入将复用已有密钥，不会重复建 Key",
+			}
+			if dryRun {
+				res.Items = append(res.Items, item)
+				continue
+			}
+			if err := provisionExistingChannelGroupKey(ctx, d, ch, policy, group, key, plat, base, accountName, keyName, localGroupIDs, &item); err != nil {
+				item.Status = "failed"
+				item.Reason = err.Error()
+				res.Failed++
+				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s", group.Name, err.Error()))
+			} else {
+				item.Status = "provisioned"
+				res.Provisioned++
+			}
+			res.Items = append(res.Items, item)
 			continue
 		}
 		res.NewGroups++
-		plat := channelGroupSyncPlatform(policy.Platform, group)
-		base := channelGroupSyncBaseURL(policy.BaseURL, ch.SiteURL, plat)
 		keyName := sanitizeChannelGroupKeyName(policy.KeyPrefix, group.Name)
 		input := channelKeySub2APIAccountInput{
-			Name:                    fmt.Sprintf("%s · %s", ch.Name, group.Name),
+			Name:                    accountName,
 			Platform:                plat,
 			BaseURL:                 base,
 			GroupIDs:                localGroupIDs,
@@ -473,7 +571,7 @@ func reconcileChannelUpstreamGroups(
 			Platform:          plat,
 			BaseURL:           base,
 			KeyName:           keyName,
-			AccountName:       fmt.Sprintf("%s · %s", ch.Name, group.Name),
+			AccountName:       accountName,
 			LocalGroupIDs:     localGroupIDs,
 			Status:            "planned",
 		}
@@ -531,30 +629,16 @@ func reconcileChannelUpstreamGroups(
 			Ratio:             k.GroupRatio,
 			KeyName:           strings.TrimSpace(k.Name),
 			Status:            "orphan_key",
-			Reason:            "上游分组已不存在，该密钥已成为孤儿密钥",
+			Reason:            "上游分组已不存在，该密钥已成为孤儿密钥；仅提示报警，不在 OPS 强制删除",
 			UpstreamKeyID:     k.ID,
 			LinkedAccountIDs:  linkedAccountsByKeyID[k.ID],
 		}
-		if dryRun || !policy.AutoDeleteOrphanKeys {
-			if !dryRun && !policy.AutoDeleteOrphanKeys {
-				item.Status = "skipped"
-				item.Reason += "；当前未开启自动删除孤儿密钥，可在策略中开启或手动清理"
-			}
-			res.Skipped++
-			res.Items = append(res.Items, item)
-			continue
-		}
-		if err := deleteOrphanUpstreamKey(ctx, d, ch, k, linkedAccountsByKeyID[k.ID]); err != nil {
-			item.Status = "failed"
-			item.Reason = err.Error()
-			res.Failed++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 清理孤儿密钥失败: %s", k.Name, err.Error()))
-		} else {
-			item.Status = "deleted"
-			item.Reason = "已删除上游孤儿密钥，并停用/解绑关联的 Sub2API 账号"
-			res.DeletedKeys++
-		}
+		res.Skipped++
+		res.Warnings = append(res.Warnings, fmt.Sprintf("孤儿密钥 #%d（%s）无法安全清理，请到上游站点处理", k.ID, strings.TrimSpace(k.Name)))
 		res.Items = append(res.Items, item)
+		_ = policy.AutoDeleteOrphanKeys
+		_ = dryRun
+		continue
 	}
 	return res, nil
 }
@@ -586,6 +670,74 @@ func deleteOrphanUpstreamKey(ctx context.Context, d *Deps, ch storage.Channel, k
 	}
 	invalidateChannelAPIKeysCache(ch.ID)
 	deleteOHLaoRevealedAPIKeyEntry(ch.ID, key.ID)
+	invalidateChannelRelatedCaches(ctx, d, ch.ID)
+	return nil
+}
+
+func channelGroupSyncAccountName(ch storage.Channel, groupName string) string {
+	name := fmt.Sprintf("[%s] %s", strings.TrimSpace(ch.Name), strings.TrimSpace(groupName))
+	if runes := []rune(name); len(runes) > 100 {
+		name = string(runes[:100])
+	}
+	return name
+}
+
+func provisionExistingChannelGroupKey(
+	ctx context.Context,
+	d *Deps,
+	ch storage.Channel,
+	policy storage.OHLaoChannelGroupSyncPolicy,
+	group connector.APIKeyGroup,
+	key connector.APIKey,
+	platform, baseURL, accountName, keyName string,
+	localGroupIDs []int64,
+	item *channelGroupSyncItem,
+) error {
+	adminClient, _, err := resolveChannelKeysAdminClient(ctx, d)
+	if err != nil {
+		return err
+	}
+	plainKey := normalizeChannelAPIKeySecret(ch.Type, key.Key)
+	if !isPlaintextAPIKey(plainKey) {
+		if revealed, rErr := d.ChannelSvc.RevealAPIKey(ctx, ch.ID, key.ID); rErr == nil {
+			plainKey = normalizeChannelAPIKeySecret(ch.Type, revealed)
+		}
+	}
+	if !isPlaintextAPIKey(plainKey) {
+		return errors.New("上游已有密钥，但无法读取完整明文，不能自动接入 Sub2API")
+	}
+	setOHLaoRevealedAPIKeyEntry(ch.ID, key.ID, ohlaoRevealedAPIKeyEntry{
+		plain:     plainKey,
+		expiresAt: time.Now().Add(ohlaoRevealedKeyPositiveTTL),
+	}, time.Now())
+	if policy.AutoRenameKeys && strings.TrimSpace(keyName) != "" && strings.TrimSpace(key.Name) != strings.TrimSpace(keyName) {
+		newName := strings.TrimSpace(keyName)
+		if _, uErr := d.ChannelSvc.UpdateAPIKey(ctx, ch.ID, key.ID, connector.APIKeyUpdateRequest{Name: &newName}); uErr != nil {
+			return fmt.Errorf("上游已有密钥自动改名失败: %w", uErr)
+		}
+	}
+	groupLabel := strings.TrimSpace(group.Name)
+	subInput := &channelKeySub2APIAccountInput{
+		Name:                    accountName,
+		Platform:                platform,
+		BaseURL:                 baseURL,
+		GroupIDs:                localGroupIDs,
+		Priority:                policy.Priority,
+		Concurrency:             policy.Concurrency,
+		ConfirmMixedChannelRisk: policy.ConfirmMixedChannelRisk,
+	}
+	subInput.RateMultiplier = resolveEffectiveRatioForUpstreamGroup(d, ch, groupLabel)
+	accountReq := buildSub2APICreateAccountRequest(ch, key.ID, groupLabel, key.Name, plainKey, subInput)
+	idemKey := fmt.Sprintf("ohlao-ops-group-sync-existing-%d-%d", ch.ID, key.ID)
+	account, err := adminClient.CreateAccount(ctx, accountReq, idemKey)
+	if err != nil {
+		return fmt.Errorf("复用已有密钥创建 Sub2API 账号失败: %w", err)
+	}
+	if account != nil && account.ID > 0 {
+		item.Sub2APIAccountID = account.ID
+		_ = probeAndFillNewAccountModelMapping(ctx, account.ID, accountReq.Platform, baseURL, plainKey)
+	}
+	invalidateChannelAPIKeysCache(ch.ID)
 	invalidateChannelRelatedCaches(ctx, d, ch.ID)
 	return nil
 }
@@ -745,6 +897,9 @@ func channelGroupSyncRunHandler(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadGateway, err)
 		return
 	}
+	if !dryRun && (policy.AutoRenameKeys || policy.AutoCleanupStaleAccounts) {
+		runChannelAutoMaintenance(c.Request.Context(), d, *ch, policy, &res)
+	}
 	if !dryRun {
 		saveChannelGroupSyncResult(c.Request.Context(), d, channelID, res)
 	}
@@ -767,6 +922,11 @@ func RunScheduledUpstreamGroupSync(ctx context.Context, d *Deps) {
 		if err != nil || ch == nil {
 			continue
 		}
+		if policy.IntervalMinutes > 0 && policy.LastRunAt != nil {
+			if time.Since(*policy.LastRunAt) < time.Duration(policy.IntervalMinutes)*time.Minute {
+				continue
+			}
+		}
 		dryRun := policy.Mode != channelGroupSyncModeApply
 		if !dryRun && sub2api.WriteDisabled() {
 			saveChannelGroupSyncResult(ctx, d, policy.ChannelID, channelGroupSyncResult{
@@ -780,6 +940,9 @@ func RunScheduledUpstreamGroupSync(ctx context.Context, d *Deps) {
 		}
 		unlock := lockChannelGroupSync(policy.ChannelID)
 		res, err := reconcileChannelUpstreamGroups(ctx, d, *ch, policy, dryRun)
+		if err == nil && !dryRun && (policy.AutoRenameKeys || policy.AutoCleanupStaleAccounts) {
+			runChannelAutoMaintenance(ctx, d, *ch, policy, &res)
+		}
 		unlock()
 		if err != nil {
 			continue

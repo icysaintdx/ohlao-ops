@@ -46,12 +46,16 @@ const DEFAULT_FORM: ChannelGroupSyncPolicyInput = {
   enabled: false,
   mode: "observe",
   group_pattern: "",
+  group_names: [],
+  interval_minutes: 0,
+  auto_rename_keys: false,
+  auto_cleanup_stale_accounts: false,
   platform: "auto",
   base_url: "",
   group_ids: [],
   priority: 10,
   concurrency: 10,
-  key_prefix: "ops",
+  key_prefix: "",
   confirm_mixed_channel_risk: false,
   auto_delete_orphan_keys: false,
 }
@@ -61,12 +65,16 @@ function formFromPolicy(policy: ChannelGroupSyncPolicy): ChannelGroupSyncPolicyI
     enabled: Boolean(policy.enabled),
     mode: policy.mode === "apply" ? "apply" : "observe",
     group_pattern: policy.group_pattern || "",
+    group_names: Array.isArray(policy.group_names) ? policy.group_names : [],
+    interval_minutes: policy.interval_minutes || 0,
+    auto_rename_keys: Boolean(policy.auto_rename_keys),
+    auto_cleanup_stale_accounts: Boolean(policy.auto_cleanup_stale_accounts),
     platform: policy.platform || "auto",
     base_url: policy.base_url || "",
     group_ids: Array.isArray(policy.group_ids) ? policy.group_ids : [],
     priority: policy.priority || 10,
     concurrency: policy.concurrency || 10,
-    key_prefix: policy.key_prefix || "ops",
+    key_prefix: policy.key_prefix || "",
     confirm_mixed_channel_risk: Boolean(policy.confirm_mixed_channel_risk),
     auto_delete_orphan_keys: Boolean(policy.auto_delete_orphan_keys),
   }
@@ -134,6 +142,7 @@ export function ChannelGroupSyncDialog({
         ...form,
         priority: Number(form.priority) || 10,
         concurrency: Number(form.concurrency) || 10,
+        interval_minutes: Math.max(0, Math.floor(Number(form.interval_minutes) || 0)),
       }
       const saved = await apiFetch<ChannelGroupSyncPolicy>(`/channels/${channelID}/group-sync-policy`, {
         method: "PUT",
@@ -174,7 +183,7 @@ export function ChannelGroupSyncDialog({
         }
         await onApplied()
       } else {
-        toast.success(`预览完成：发现 ${res.new_groups} 个缺失分组`)
+        toast.success(`预览完成：缺失分组 ${res.new_groups} 个，已有 Key 待接入 ${res.existing_unsynced_groups} 个`)
       }
     } catch (err) {
       const msg = (err as Error).message || "执行失败"
@@ -216,8 +225,20 @@ export function ChannelGroupSyncDialog({
                   checked={form.enabled}
                   onCheckedChange={(enabled) => setForm((prev) => ({ ...prev, enabled }))}
                 />
-                <span>启用定时巡检（每 10 分钟）</span>
+                <span>启用可选定时巡检（0 分钟 = 每个调度周期）</span>
               </label>
+              <div className="space-y-1">
+                <Label htmlFor="cgs-interval">巡检间隔（分钟，可选）</Label>
+                <Input
+                  id="cgs-interval"
+                  className="h-8 text-xs"
+                  type="number"
+                  min={0}
+                  value={form.interval_minutes ?? 0}
+                  onChange={(e) => setForm((prev) => ({ ...prev, interval_minutes: Math.max(0, Number(e.target.value) || 0) }))}
+                  placeholder="0 = 每个周期；如 30 / 60"
+                />
+              </div>
               <div className="space-y-1">
                 <Label htmlFor="cgs-mode">策略模式</Label>
                 <Select
@@ -241,6 +262,21 @@ export function ChannelGroupSyncDialog({
                   value={form.group_pattern}
                   onChange={(e) => setForm((prev) => ({ ...prev, group_pattern: e.target.value }))}
                   placeholder="留空匹配全部，如 ^(gpt|claude)"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <Label htmlFor="cgs-names">仅选定指定上游分组（可选，逗号分隔分组名）</Label>
+                <Input
+                  id="cgs-names"
+                  className="h-8 text-xs"
+                  value={(form.group_names ?? []).join(", ")}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      group_names: e.target.value.split(",").map((v) => v.trim()).filter(Boolean),
+                    }))
+                  }
+                  placeholder="留空匹配全部；例如 GPT福利组, Claude AWSQ 渠道"
                 />
               </div>
               <div className="space-y-1">
@@ -269,7 +305,7 @@ export function ChannelGroupSyncDialog({
                   className="h-8 text-xs"
                   value={form.base_url}
                   onChange={(e) => setForm((prev) => ({ ...prev, base_url: e.target.value }))}
-                  placeholder="留空使用渠道站点地址；OpenAI 自动补 /v1"
+                  placeholder="留空使用渠道站点地址，按原样使用（不再强制追加 /v1）"
                 />
               </div>
               <div className="grid grid-cols-3 gap-2 sm:col-span-2">
@@ -300,7 +336,7 @@ export function ChannelGroupSyncDialog({
                     className="h-8 text-xs"
                     value={form.key_prefix}
                     onChange={(e) => setForm((prev) => ({ ...prev, key_prefix: e.target.value }))}
-                    placeholder="ops"
+                    placeholder="留空 = Key 名直接使用当前分组名"
                   />
                 </div>
               </div>
@@ -344,19 +380,31 @@ export function ChannelGroupSyncDialog({
               </label>
               <label className="flex cursor-pointer items-center gap-2 text-xs sm:col-span-2">
                 <Switch
-                  checked={Boolean(form.auto_delete_orphan_keys)}
-                  onCheckedChange={(auto_delete_orphan_keys) =>
-                    setForm((prev) => ({ ...prev, auto_delete_orphan_keys }))
+                  checked={Boolean(form.auto_rename_keys)}
+                  onCheckedChange={(auto_rename_keys) =>
+                    setForm((prev) => ({ ...prev, auto_rename_keys }))
                   }
                 />
-                <span>自动清理上游已删除分组的孤儿密钥（同时停用并解绑对应 Sub2API 账号）</span>
+                <span>可选自动同步：上游 Key 改名与本地账号显示名跟随当前分组名</span>
               </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs sm:col-span-2">
+                <Switch
+                  checked={Boolean(form.auto_cleanup_stale_accounts)}
+                  onCheckedChange={(auto_cleanup_stale_accounts) =>
+                    setForm((prev) => ({ ...prev, auto_cleanup_stale_accounts }))
+                  }
+                />
+                <span>可选自动清理：删除上游 Key 已不存在的失效本地 Sub2API 账号</span>
+              </label>
+              <p className="text-[11px] text-muted-foreground sm:col-span-2">
+                孤儿密钥（上游分组已删除且接口无法安全删除的 Key）仅在结果中提示报警，OPS 不会强制删除。
+              </p>
             </div>
 
             {result ? (
               <div className="space-y-2 rounded-[var(--ui-radius)] border border-border p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium">最近结果：扫描 {result.scanned_groups} 个分组，已覆盖 {result.covered_groups}，缺失 {result.new_groups}，成功 {result.provisioned}，失败 {result.failed}，跳过 {result.skipped}，孤儿密钥 {result.orphan_keys ?? 0}，已清理 {result.deleted_keys ?? 0}</span>
+                  <span className="font-medium">最近结果：扫描 {result.scanned_groups} 个分组，已覆盖 {result.covered_groups}，缺失 {result.new_groups}，成功 {result.provisioned}，改名 Key {result.keys_renamed ?? 0}/账号 {result.accounts_renamed ?? 0}，清理失效账号 {result.stale_accounts_deleted ?? 0}，失败 {result.failed}，跳过 {result.skipped}，孤儿密钥 {result.orphan_keys ?? 0}</span>
                   <span className="text-muted-foreground">{result.dry_run ? "预览" : "已执行"}</span>
                 </div>
                 {result.skipped_reason === "write_disabled" ? (
